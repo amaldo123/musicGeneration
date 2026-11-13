@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field, replace
-from typing import Optional, Sequence, Tuple
+from typing import Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -98,6 +98,7 @@ class PlanningSection:
     end_time: int
     boundary_level: int
     target_tension_arc: Tuple[float, ...] = (0.2, 0.85, 0.25)
+    track_tension_arcs: Tuple[Tuple[str, Tuple[float, ...]], ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
@@ -113,6 +114,17 @@ class PlanningSection:
         for idx, value in enumerate(arc):
             _require_real(f"target_tension_arc[{idx}]", value)
         object.__setattr__(self, "target_tension_arc", arc)
+        raw_track_arcs = self.track_tension_arcs
+        if isinstance(raw_track_arcs, Mapping):
+            raw_track_arcs = tuple(raw_track_arcs.items())
+        track_arcs = tuple((str(name), tuple(float(value) for value in values))
+                           for name, values in raw_track_arcs)
+        if len({name for name, _ in track_arcs}) != len(track_arcs):
+            raise ValueError("track_tension_arcs track names must be unique")
+        for name, values in track_arcs:
+            if not name.strip() or len(values) < 2 or any(not 0.0 <= value <= 1.0 for value in values):
+                raise ValueError("each track tension arc needs a name and at least two values in [0, 1]")
+        object.__setattr__(self, "track_tension_arcs", track_arcs)
 
 
 @dataclass(frozen=True)
@@ -136,6 +148,7 @@ class MethodARunConfig:
     max_fallback_iterations: int = 100
     endpoint_interior_margin: float = 1e-2
     endpoint_marginal_tolerance: float = 1e-6
+    sections: Optional[Tuple[PlanningSection, ...]] = None
 
     def __post_init__(self) -> None:
         # Validates positivity and the tolerance relations in one place.
@@ -161,6 +174,11 @@ class MethodARunConfig:
         _require_int("edo", self.edo, minimum=1)
         if self.sb_config is not None and self.sb_config.horizon_t != self.total_beats:
             raise ValueError("sb_config.horizon_t must equal total_beats for Method A runs.")
+        if self.sections is not None:
+            sections = tuple(self.sections)
+            if not sections or any(not isinstance(section, PlanningSection) for section in sections):
+                raise ValueError("sections must contain PlanningSection values.")
+            object.__setattr__(self, "sections", sections)
         if (
             self.plan_config.sectioning_strategy is SectioningStrategy.SECTION_WISE
             and len(self.plan_config.section_names) > self.total_beats
@@ -419,6 +437,13 @@ def _choose_endpoint_state(
 
 
 def build_section_plan(run_config: MethodARunConfig) -> Tuple[PlanningSection, ...]:
+    if run_config.sections is not None:
+        sections = run_config.sections
+        if sections[0].start_time != 0 or sections[-1].end_time != run_config.total_beats:
+            raise ValueError("Authored sections must span the complete song timeline.")
+        if any(left.end_time != right.start_time for left, right in zip(sections, sections[1:])):
+            raise ValueError("Authored sections must be contiguous and non-overlapping.")
+        return sections
     plan_config = run_config.plan_config
     if plan_config.sectioning_strategy is SectioningStrategy.SINGLE_PASS:
         name = (
@@ -861,6 +886,7 @@ def run_section_wise(
             # Use cumulative time for metrical phase, even though solves use local time.
             boundary_run = replace(
                 run_config, total_beats=section.end_time, sb_config=None,
+                  sections=None,
                 plan_config=replace(run_config.plan_config,
                                     sectioning_strategy=SectioningStrategy.SINGLE_PASS),
             )
@@ -898,6 +924,10 @@ def run_section_wise(
         stage = "graph construction"
         try:
             horizon = section.end_time - section.start_time
+            _logger.info(
+                "Building section %d/%d '%s' (%d beats)",
+                index + 1, len(sections), section.name, horizon,
+            )
             local_sb = replace(sb_config, horizon_t=horizon)
             start = replace(boundaries[index], layer=replace(boundaries[index].layer, time_index=0))
             end = replace(boundaries[index + 1], layer=replace(boundaries[index + 1].layer, time_index=horizon))
@@ -926,6 +956,9 @@ def run_section_wise(
     for index, (section, graph, local_sb, stream_id) in enumerate(pending):
         stage = "endpoint bridge solve"
         try:
+            _logger.info(
+                "Solving section %d/%d '%s'", index + 1, len(pending), section.name,
+            )
             start = replace(
                 boundaries[index],
                 layer=replace(boundaries[index].layer, time_index=0),

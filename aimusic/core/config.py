@@ -323,6 +323,7 @@ class DecodeConfig:
     # instead, so a probabilistic activation policy can be swapped in without
     # touching gen_bass/gen_comping/gen_lead/gen_drums.
     deterministic_activation: bool = True
+    ensemble_silence_limit_beats: int = 3
 
     def __post_init__(self) -> None:
         _require_int("subbeats_per_beat", self.subbeats_per_beat, minimum=1)
@@ -357,6 +358,7 @@ class DecodeConfig:
         )
         if not isinstance(self.deterministic_activation, bool):
             raise TypeError("deterministic_activation must be a bool.")
+        _require_int("ensemble_silence_limit_beats", self.ensemble_silence_limit_beats, minimum=1)
 
 
 @dataclass(frozen=True)
