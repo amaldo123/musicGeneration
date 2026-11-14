@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from typing import (
     Generic,
@@ -72,6 +73,10 @@ class BeatWindow:
     is_last_beat: bool
     is_phrase_start: bool
     is_phrase_end: bool
+    section_name: Optional[str] = None
+    target_tension: Optional[float] = None
+    scale_pitch_classes: Tuple[int, ...] = ()
+    track_tensions: Tuple[Tuple[str, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -97,8 +102,7 @@ class LeadDecoderState:
 
 @dataclass(frozen=True)
 class DrumDecoderState:
-    """`gen_drums` needs no cross-beat memory today; kept explicit (rather
-    than omitted) so all four tracks share one composition contract."""
+    """Reserved per-track memory for phrase-aware drum fills."""
 
 
 DecoderStateT = TypeVar("DecoderStateT")
@@ -131,12 +135,39 @@ class TrackGenerator(Protocol[DecoderStateT]):
         ...
 
 
-def _build_windows(states: Sequence[BeatState]) -> Tuple[BeatWindow, ...]:
+def _build_windows(states: Sequence[BeatState],
+                   sections: Optional[Sequence[object]] = None,
+                   scale_pitch_classes: Sequence[int] = ()) -> Tuple[BeatWindow, ...]:
     total = len(states)
     windows = []
     for beat_index, state in enumerate(states):
         prev_state = states[beat_index - 1] if beat_index > 0 else None
         next_state = states[beat_index + 1] if beat_index + 1 < total else None
+        section = next((item for item in sections or ()
+                        if item.start_time <= beat_index < item.end_time), None)
+        target_tension = None
+        track_tensions = []
+        if section is not None:
+            arc = tuple(section.target_tension_arc)
+            if arc:
+                position = (beat_index - section.start_time) / max(1, section.end_time - section.start_time - 1)
+                scaled = position * (len(arc) - 1)
+                left = math.floor(scaled)
+                fraction = scaled - left
+                target_tension = float(arc[left] * (1.0 - fraction)
+                                       + arc[min(left + 1, len(arc) - 1)] * fraction)
+            for track_name, track_arc in getattr(section, "track_tension_arcs", ()):
+                arc = tuple(track_arc)
+                if not arc:
+                    continue
+                scaled = position * (len(arc) - 1)
+                left = math.floor(scaled)
+                fraction = scaled - left
+                track_tensions.append((
+                    track_name,
+                    float(arc[left] * (1.0 - fraction)
+                          + arc[min(left + 1, len(arc) - 1)] * fraction),
+                ))
         windows.append(
             BeatWindow(
                 beat_index=beat_index,
@@ -147,6 +178,10 @@ def _build_windows(states: Sequence[BeatState]) -> Tuple[BeatWindow, ...]:
                 is_last_beat=beat_index == total - 1,
                 is_phrase_start=state.boundary_lvl > 0 and prev_state is None,
                 is_phrase_end=state.boundary_lvl > 0 and next_state is None,
+                section_name=None if section is None else section.name,
+                target_tension=target_tension,
+                scale_pitch_classes=tuple(scale_pitch_classes),
+                track_tensions=tuple(track_tensions),
             )
         )
     return tuple(windows)
@@ -261,6 +296,19 @@ def _tension_level(state: BeatState, vocabularies: Vocabularies) -> float:
     return min(1.0, tension)
 
 
+def _musical_tension(state: BeatState, window: BeatWindow,
+                     vocabularies: Vocabularies, *, track: Optional[str] = None) -> float:
+    """Blend realized BeatState tension with a track-specific section arc."""
+    realized = _tension_level(state, vocabularies)
+    target = (dict(window.track_tensions).get(track)
+              if track is not None else None)
+    if target is None:
+        target = window.target_tension
+    if target is None:
+        return realized
+    return min(1.0, max(0.0, 0.5 * realized + 0.5 * target))
+
+
 def _unit_to_velocity(tension: float, decode_config: DecodeConfig) -> float:
     low, high = decode_config.tension_velocity_range
     return low + ((high - low) * tension)
@@ -276,7 +324,10 @@ def _should_emit(
 ) -> bool:
     if track_density <= 0.0:
         return False
-    activation = track_density + (0.15 * tension) + (0.2 if strong else 0.0)
+    # Treat the user density as a peak-section target. Track-specific section
+    # tension then thins quiet sections and fills high-tension sections.
+    dynamic_density = track_density * (0.45 + 0.65 * tension)
+    activation = dynamic_density + (0.2 if strong else 0.0)
     return activation_unit < min(1.0, activation)
 
 
@@ -473,9 +524,20 @@ def gen_bass(
 ) -> TrackStepResult[BassDecoderState]:
     """Pure per-beat bass generator (REQ-11)."""
     activation_unit, key = _activation_unit(key, decode_config, window)
-    tension = _tension_level(state, vocabularies)
+    tension = _musical_tension(state, window, vocabularies, track="bass")
     strong = state.beat_in_bar in _strong_beats(state, vocabularies)
-    if not _should_emit(decode_config.bass_density, activation_unit, tension, strong=strong):
+    if decode_config.bass_density <= 0.0:
+        return TrackStepResult(events=(), decoder_state=decoder_state, key=key)
+    chord_changed = (
+        window.prev_state is not None
+        and window.prev_state.chord_id != state.chord_id
+    )
+    bass_anchor = (
+        state.beat_in_bar == 0 or state.boundary_lvl > 0 or chord_changed
+    )
+    if not bass_anchor and not _should_emit(
+        decode_config.bass_density, activation_unit, tension, strong=strong
+    ):
         return TrackStepResult(events=(), decoder_state=decoder_state, key=key)
 
     chord = _chord_token(state, vocabularies)
@@ -518,6 +580,7 @@ def generate_bass_events(
     edo: int = 12,
     ticks_per_beat: int = DEFAULT_TICKS_PER_BEAT,
     include_terminal_state: bool = False,
+    sections: Optional[Sequence[object]] = None,
 ) -> tuple[Tuple[NoteEvent, ...], RNGKey]:
     """Whole-path bass track, composed from `gen_bass` via `_run_track`."""
     if not isinstance(key, RNGKey):
@@ -525,7 +588,7 @@ def generate_bass_events(
     validate_vocabulary_compatibility(vocabularies, edo)
     states = _decode_states(path, include_terminal_state=include_terminal_state)
     resolved_decode = DecodeConfig() if decode_config is None else decode_config
-    windows = _build_windows(states)
+    windows = _build_windows(states, sections=sections)
     events, next_key, _ = _run_track(
         states,
         windows,
@@ -552,15 +615,14 @@ def gen_comping(
     ticks_per_beat: int = DEFAULT_TICKS_PER_BEAT,
 ) -> TrackStepResult[CompingDecoderState]:
     """Pure per-beat comping generator (REQ-11)."""
-    # Comping has no probabilistic activation gate (unlike bass/lead/drums),
-    # but the key is still advanced once per beat for a uniform contract.
-    key = key.next_key()
-    if decode_config.comping_density <= 0.0:
+    activation_unit, key = _activation_unit(key, decode_config, window)
+    tension = _musical_tension(state, window, vocabularies, track="comping")
+    strong = state.beat_in_bar in _strong_beats(state, vocabularies)
+    if not _should_emit(decode_config.comping_density, activation_unit, tension, strong=strong):
         return TrackStepResult(events=(), decoder_state=decoder_state, key=key)
 
     groove = _groove_token(state, vocabularies)
     offsets = _family_offsets(groove, decode_config.subbeats_per_beat)
-    tension = _tension_level(state, vocabularies)
     chord = _chord_token(state, vocabularies)
     pitch_classes = tuple(sorted(chord_pitch_classes(chord.root_pc, chord.quality, edo)))
     voice_count = max(
@@ -585,7 +647,8 @@ def gen_comping(
     next_voicing = tuple(sorted(voices))
 
     events: list[NoteEvent] = []
-    for offset in offsets[: max(1, round(decode_config.comping_density * len(offsets)))]:
+    dynamic_density = decode_config.comping_density * (0.45 + 0.65 * tension)
+    for offset in offsets[: max(1, round(dynamic_density * len(offsets)))]:
         ton = (window.beat_index * ticks_per_beat) + (
             (ticks_per_beat // decode_config.subbeats_per_beat) * offset
         )
@@ -615,6 +678,7 @@ def generate_comping_events(
     edo: int = 12,
     ticks_per_beat: int = DEFAULT_TICKS_PER_BEAT,
     include_terminal_state: bool = False,
+    sections: Optional[Sequence[object]] = None,
 ) -> tuple[Tuple[NoteEvent, ...], RNGKey]:
     """Whole-path comping track, composed from `gen_comping` via `_run_track`."""
     if not isinstance(key, RNGKey):
@@ -622,7 +686,7 @@ def generate_comping_events(
     validate_vocabulary_compatibility(vocabularies, edo)
     states = _decode_states(path, include_terminal_state=include_terminal_state)
     resolved_decode = DecodeConfig() if decode_config is None else decode_config
-    windows = _build_windows(states)
+    windows = _build_windows(states, sections=sections)
     events, next_key, _ = _run_track(
         states,
         windows,
@@ -650,7 +714,7 @@ def gen_lead(
 ) -> TrackStepResult[LeadDecoderState]:
     """Pure per-beat lead generator (REQ-11)."""
     activation_unit, key = _activation_unit(key, decode_config, window)
-    tension = _tension_level(state, vocabularies)
+    tension = _musical_tension(state, window, vocabularies, track="lead")
     strong = state.beat_in_bar in _strong_beats(state, vocabularies)
     if not _should_emit(decode_config.lead_density, activation_unit, tension, strong=strong):
         return TrackStepResult(events=(), decoder_state=decoder_state, key=key)
@@ -660,6 +724,10 @@ def gen_lead(
 
     prev_pitch = decoder_state.prev_pitch
     head_pc = _head_pitch_class(state, vocabularies, edo)
+    if window.scale_pitch_classes:
+        allowed = tuple(value % edo for value in window.scale_pitch_classes)
+        head_pc = min(allowed, key=lambda value: min((value - head_pc) % edo,
+                                                     (head_pc - value) % edo))
     # Start near the register center so descending motion has room as well.
     anchor = prev_pitch if prev_pitch is not None else sum(decode_config.lead_register) // 2
     pitch = _nearest_pitch(anchor, (head_pc,), decode_config.lead_register, edo)
@@ -698,6 +766,9 @@ def generate_lead_events(
     edo: int = 12,
     ticks_per_beat: int = DEFAULT_TICKS_PER_BEAT,
     include_terminal_state: bool = False,
+    generator: Optional[TrackGenerator[LeadDecoderState]] = None,
+    sections: Optional[Sequence[object]] = None,
+    scale_pitch_classes: Sequence[int] = (),
 ) -> tuple[Tuple[NoteEvent, ...], RNGKey]:
     """Whole-path lead track, composed from `gen_lead` via `_run_track`."""
     if not isinstance(key, RNGKey):
@@ -705,13 +776,14 @@ def generate_lead_events(
     validate_vocabulary_compatibility(vocabularies, edo)
     states = _decode_states(path, include_terminal_state=include_terminal_state)
     resolved_decode = DecodeConfig() if decode_config is None else decode_config
-    windows = _build_windows(states)
+    windows = _build_windows(states, sections=sections,
+                             scale_pitch_classes=scale_pitch_classes)
     events, next_key, _ = _run_track(
         states,
         windows,
         key=key,
         initial_decoder_state=LeadDecoderState(),
-        generator=gen_lead,
+        generator=gen_lead if generator is None else generator,
         decode_config=resolved_decode,
         vocabularies=vocabularies,
         edo=edo,
@@ -736,35 +808,81 @@ def gen_drums(
     fixed MIDI numbers, not EDO-relative."""
     del edo
     activation_unit, key = _activation_unit(key, decode_config, window)
-    tension = _tension_level(state, vocabularies)
+    tension = _musical_tension(state, window, vocabularies, track="drums")
     strong = state.beat_in_bar in _strong_beats(state, vocabularies)
-    if not _should_emit(decode_config.drum_density, activation_unit, tension, strong=strong):
+    if decode_config.drum_density <= 0.0:
         return TrackStepResult(events=(), decoder_state=decoder_state, key=key)
-
+    should_emit = _should_emit(
+        decode_config.drum_density, activation_unit, tension, strong=strong
+    )
     step_ticks = ticks_per_beat // decode_config.subbeats_per_beat
     groove = _groove_token(state, vocabularies)
     offsets = _family_offsets(groove, decode_config.subbeats_per_beat)
-    offset_count = max(1, round(decode_config.drum_density * len(offsets)))
+    dynamic_density = decode_config.drum_density * (0.45 + 0.65 * tension)
     events: list[NoteEvent] = []
-    for offset in offsets[:offset_count]:
-        ton = (window.beat_index * ticks_per_beat) + (offset * step_ticks)
-        pitch = (
-            DRUM_PITCHES["kick"] if strong and offset == 0 else DRUM_PITCHES["hat_closed"]
+    beat_start = window.beat_index * ticks_per_beat
+
+    # A light closed-hat pulse is the rhythmic floor. Kick and snare anchors
+    # follow the meter, while density and the activation draw control extra
+    # groove-family hits. Density zero remains a hard mute above.
+    _append_event(
+        events,
+        ton=beat_start,
+        duration=max(step_ticks // 2, 1),
+        pitch=DRUM_PITCHES["hat_closed"],
+        velocity=0.22 + (0.22 * tension),
+        expression=_unit_to_expression(tension, decode_config),
+        track="drums",
+    )
+    if state.beat_in_bar == 0 or (strong and state.beat_in_bar != 0):
+        anchor_pitch = DRUM_PITCHES["kick"]
+    else:
+        meter = vocabularies.meters.token_for_id(state.meter_id)
+        weak_beats = tuple(
+            beat for beat in range(meter.beats_per_bar)
+            if beat not in meter.strong_beats
         )
-        if offset == 0 and not strong:
-            pitch = DRUM_PITCHES["snare"]
-        if state.boundary_lvl > 1 and offset == 0:
-            pitch = DRUM_PITCHES["kick"]
+        if meter.beats_per_bar == 4:
+            backbeats = (1, 3)
+        elif meter.beats_per_bar == 3:
+            backbeats = (2,)
+        elif meter.beats_per_bar == 5:
+            backbeats = (2, 4)
+        elif meter.beats_per_bar == 7:
+            backbeats = (2, 4, 6)
+        else:
+            backbeats = weak_beats[-1:]
+        anchor_pitch = DRUM_PITCHES["snare"] if state.beat_in_bar in backbeats else None
+    if anchor_pitch is not None:
+        _append_event(
+            events,
+            ton=beat_start,
+            duration=max(step_ticks // 2, 1),
+            pitch=anchor_pitch,
+            velocity=(0.34 + 0.48 * tension),
+            expression=_unit_to_expression(tension, decode_config),
+            track="drums",
+        )
+
+    if should_emit and len(offsets) > 1 and activation_unit < dynamic_density:
+        offset = offsets[1]
+        pitch = (DRUM_PITCHES["snare"]
+                 if state.beat_in_bar % 2 else DRUM_PITCHES["hat_closed"])
+        ton = beat_start + (offset * step_ticks)
         _append_event(
             events,
             ton=ton,
             duration=max(step_ticks // 2, 1),
             pitch=pitch,
-            velocity=_unit_to_velocity(tension, decode_config),
+            velocity=0.28 + (0.42 * tension),
             expression=_unit_to_expression(tension, decode_config),
             track="drums",
         )
-    return TrackStepResult(events=tuple(events), decoder_state=decoder_state, key=key)
+    return TrackStepResult(
+        events=tuple(events),
+        decoder_state=DrumDecoderState(),
+        key=key,
+    )
 
 
 def generate_drum_events(
@@ -775,19 +893,21 @@ def generate_drum_events(
     vocabularies: Vocabularies,
     ticks_per_beat: int = DEFAULT_TICKS_PER_BEAT,
     include_terminal_state: bool = False,
+    generator: Optional[TrackGenerator[DrumDecoderState]] = None,
+    sections: Optional[Sequence[object]] = None,
 ) -> tuple[Tuple[NoteEvent, ...], RNGKey]:
     """Whole-path drum track, composed from `gen_drums` via `_run_track`."""
     if not isinstance(key, RNGKey):
         raise TypeError("key must be an RNGKey.")
     states = _decode_states(path, include_terminal_state=include_terminal_state)
     resolved_decode = DecodeConfig() if decode_config is None else decode_config
-    windows = _build_windows(states)
+    windows = _build_windows(states, sections=sections)
     events, next_key, _ = _run_track(
         states,
         windows,
         key=key,
         initial_decoder_state=DrumDecoderState(),
-        generator=gen_drums,
+        generator=gen_drums if generator is None else generator,
         decode_config=resolved_decode,
         vocabularies=vocabularies,
         edo=12,
@@ -806,6 +926,11 @@ def decode_path_to_score(
     ticks_per_beat: int = DEFAULT_TICKS_PER_BEAT,
     tempo_bpm: float = 120.0,
     include_terminal_state: bool = False,
+    lead_generator: Optional[TrackGenerator[LeadDecoderState]] = None,
+    drum_generator: Optional[TrackGenerator[DrumDecoderState]] = None,
+    sections: Optional[Sequence[object]] = None,
+    scale_pitch_classes: Sequence[int] = (),
+    instrument_layers: Sequence[object] = (),
 ) -> tuple[Score, RNGKey]:
     """Decode a BeatState path into a multi-track symbolic score."""
     if not isinstance(key, RNGKey):
@@ -824,6 +949,7 @@ def decode_path_to_score(
                 edo=edo,
                 ticks_per_beat=ticks_per_beat,
                 include_terminal_state=True,
+                sections=sections,
             )
     bass, _ = generate_bass_events(
                 states,
@@ -833,6 +959,7 @@ def decode_path_to_score(
                 edo=edo,
                 ticks_per_beat=ticks_per_beat,
                 include_terminal_state=True,
+                sections=sections,
             )
     lead, _ = generate_lead_events(
                 states,
@@ -842,6 +969,9 @@ def decode_path_to_score(
                 edo=edo,
                 ticks_per_beat=ticks_per_beat,
                 include_terminal_state=True,
+                generator=lead_generator,
+                sections=sections,
+                scale_pitch_classes=scale_pitch_classes,
             )
     drums, _ = generate_drum_events(
                 states,
@@ -850,8 +980,70 @@ def decode_path_to_score(
                 vocabularies=vocabularies,
                 ticks_per_beat=ticks_per_beat,
                 include_terminal_state=True,
+                generator=drum_generator,
+                sections=sections,
             )
     events = list(comping) + list(bass) + list(lead) + list(drums)
+    if instrument_layers:
+        windows = _build_windows(states, sections=sections)
+        for layer in instrument_layers:
+            active = False
+            layer_sections = set(layer.sections)
+            for index, (state, window) in enumerate(zip(states, windows)):
+                if window.section_name not in layer_sections:
+                    active = False
+                    continue
+                tension = _musical_tension(
+                    state, window, vocabularies, track=layer.track_name
+                )
+                was_active = active
+                active = tension >= (layer.threshold_off if active else layer.threshold_on)
+                if not active:
+                    continue
+                chord = _chord_token(state, vocabularies)
+                chord_pcs = chord_pitch_classes(chord.root_pc, chord.quality, edo)
+                pcs = tuple(pc_value for pc_value in chord_pcs
+                            if not scale_pitch_classes or pc_value % edo in scale_pitch_classes)
+                if not pcs:
+                    pcs = chord_pcs
+                # Let the pad hold until the next harmonic or section boundary.
+                # Brass answers on metrical accents, with a wider voicing only
+                # at major phrase boundaries.
+                strong = state.beat_in_bar in _strong_beats(state, vocabularies)
+                phrase_accent = strong or state.boundary_lvl >= 2
+                if layer.role == "accent" and not phrase_accent:
+                    continue
+                if layer.role == "sustain" and index > 0:
+                    previous_window = windows[index - 1]
+                    previous_state = states[index - 1]
+                    if (was_active and previous_window.section_name == window.section_name
+                            and previous_state.chord_id == state.chord_id
+                            and active):
+                        continue
+                base = 60 if layer.role == "sustain" else 67
+                if layer.role == "sustain":
+                    end_index = index + 1
+                    max_hold = max(1, _meter_beats(state, vocabularies))
+                    while end_index < len(states) and end_index - index < max_hold:
+                        if (windows[end_index].section_name != window.section_name
+                                or states[end_index].chord_id != state.chord_id):
+                            break
+                        end_index += 1
+                    duration = max(1, end_index - index) * ticks_per_beat
+                    layer_pitches = pcs[:3]
+                    velocity = min(0.86, 0.22 + 0.54 * tension)
+                else:
+                    duration = max(1, ticks_per_beat // 2)
+                    layer_pitches = pcs[:2] if state.boundary_lvl >= 2 else pcs[:1]
+                    velocity = min(0.84, 0.24 + 0.48 * tension)
+                for pitch_class in layer_pitches:
+                    pitch = min(96, max(48, base + round(int(pitch_class) * 12 / edo)))
+                    events.append(NoteEvent(
+                        ton=window.beat_index * ticks_per_beat,
+                        toff=window.beat_index * ticks_per_beat + duration,
+                        h=pitch, v=velocity,
+                        track=layer.track_name,
+                    ))
     _logger.info(f"Decoded {len(events)} note events ({len(states)} beats)")
     return Score(
         note_events=_cleanup_events(events),

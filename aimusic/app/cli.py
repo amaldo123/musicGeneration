@@ -24,7 +24,7 @@ from aimusic.core.config import (
 )
 from aimusic.core.core_types import Score, ScoreValidationError
 from aimusic.core.rng import RNGKey
-from aimusic.core.vocab import DEFAULT_GROOVE_FAMILIES, DEFAULT_METER_SIGNATURES
+from aimusic.core.vocab import DEFAULT_GROOVE_FAMILIES, DEFAULT_METER_SIGNATURES, build_tonal_context
 from aimusic.decode import decode_path_to_score
 from aimusic.planning.plans import MethodARunConfig, PlanningSection, run_method_a
 from aimusic.render import TrackInstrumentConfig, render_midi
@@ -126,7 +126,7 @@ def _parse_track_program(value: str) -> tuple[str, int]:
     return track_name.strip(), program
 
 
-def _build_track_instruments(args: argparse.Namespace) -> dict[str, TrackInstrumentConfig]:
+def _build_track_instruments(args: argparse.Namespace, instrument_layers=()) -> dict[str, TrackInstrumentConfig]:
     instruments: dict[str, TrackInstrumentConfig] = {}
     for track_name, program in args.track_program:
         instruments[track_name.strip().lower()] = TrackInstrumentConfig(program=program)
@@ -137,21 +137,90 @@ def _build_track_instruments(args: argparse.Namespace) -> dict[str, TrackInstrum
             program=None if existing is None else existing.program,
             is_drum=True,
         )
+    for layer in instrument_layers:
+        instruments.setdefault(layer.track_name.strip().lower(),
+                               TrackInstrumentConfig(program=layer.program))
     return instruments
 
 
 def handle_generate(args: argparse.Namespace) -> None:
     """Run the current Method A pipeline and export score, MIDI, and manifest artifacts."""
+    rolling_override = getattr(args, "rolling_strength", None)
+    if rolling_override is not None and not 0.0 <= rolling_override <= 1.0:
+        print("Error: --rolling-strength must be in [0, 1].", file=sys.stderr)
+        sys.exit(1)
+    from aimusic.experimental.long_form import (
+        LongFormPlan,
+        beats_for_duration,
+        generate_automatic_plan,
+    )
+    requested_horizon = getattr(args, "max_horizon_per_solve", None)
+    plan_section_beats = min(32, requested_horizon) if requested_horizon else 32
+    requested_beats = args.beats
+    if requested_beats is None:
+        try:
+            requested_beats = beats_for_duration(
+                getattr(args, "duration_minutes", 5.0), args.tempo_bpm, args.meter
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
+    args.beats = requested_beats
+    experiment_plan = None
+    authored_sections = None
+    if getattr(args, "experimental_plan_file", None):
+        if getattr(args, "sections", None):
+            print("Error: use either --sections or --experimental-plan-file.", file=sys.stderr)
+            sys.exit(1)
+        plan_data = _load_json_file(Path(args.experimental_plan_file), kind="experimental plan")
+        experiment_plan = LongFormPlan.from_dict(
+            plan_data, total_beats=requested_beats
+        ).with_bounded_sections(plan_section_beats)
+        if experiment_plan.meter != args.meter:
+            print(f"Error: plan meter {experiment_plan.meter} must match --meter {args.meter}.", file=sys.stderr)
+            sys.exit(1)
+        args.beats = experiment_plan.total_beats
+        if getattr(args, "rolling_strength", None) is not None:
+            rolling_sections = experiment_plan.rolling_sections
+            if float(args.rolling_strength) > 0 and not rolling_sections:
+                rolling_sections = ("bridge",) if "bridge" in {s.name for s in experiment_plan.sections} else (
+                    experiment_plan.sections[-1].name,
+                )
+            experiment_plan = dataclasses.replace(
+                experiment_plan, rolling_sections=rolling_sections,
+                rolling_strength=float(args.rolling_strength),
+            )
+        authored_sections = experiment_plan.sections
     style_config = StyleConfig(
         allowed_meters=(args.meter,),
         groove_families=(args.groove_family,),
     )
+    if experiment_plan is None:
+        experiment_plan = generate_automatic_plan(
+            total_beats=args.beats, meter=args.meter, seed=args.seed,
+            vocabularies=build_tonal_context(args.edo, style_config).vocabularies,
+            rolling_strength=0.42 if rolling_override is None else float(rolling_override),
+            section_names=getattr(args, "sections", None),
+            max_section_beats=plan_section_beats,
+            scale_mode=getattr(args, "scale_mode", "auto"),
+            progression_template=getattr(args, "progression_template", "auto"),
+            orchestration=getattr(args, "orchestration", "auto"),
+        )
+        authored_sections = experiment_plan.sections
+    elif experiment_plan is not None and rolling_override is not None:
+        experiment_plan = dataclasses.replace(
+            experiment_plan, rolling_strength=float(rolling_override)
+        )
+        authored_sections = experiment_plan.sections
     decode_config = DecodeConfig(
         subbeats_per_beat=args.subbeats_per_beat,
         drum_density=args.drum_density,
         bass_density=args.bass_density,
         comping_density=args.comping_density,
         lead_density=args.lead_density,
+        # Independent named RNG streams keep bass, lead, and drum rests from
+        # aligning on the same fixed beat-index activation value.
+        deterministic_activation=False,
     )
     run_config = MethodARunConfig(
         total_beats=args.beats,
@@ -165,12 +234,16 @@ def handle_generate(args: argparse.Namespace) -> None:
         ),
         edo=args.edo,
         plan_config=PlanConfig(
-            sectioning_strategy=(SectioningStrategy.SECTION_WISE if getattr(args, "sections", None)
+            sectioning_strategy=(SectioningStrategy.SECTION_WISE if (getattr(args, "sections", None) or experiment_plan)
                                  else SectioningStrategy.SINGLE_PASS),
-            section_names=tuple(getattr(args, "sections", None) or ()),
+            section_names=(tuple(section.name for section in authored_sections)
+                           if authored_sections is not None else tuple(getattr(args, "sections", None) or ())),
         ),
         sb_config=SBConfig(horizon_t=args.beats,
-                           max_horizon_per_solve=getattr(args, "max_horizon_per_solve", None)),
+                           max_horizon_per_solve=(getattr(args, "max_horizon_per_solve", None)
+                               or (max(section.end_time - section.start_time for section in authored_sections)
+                                   if authored_sections is not None else None))),
+        sections=authored_sections,
     )
     prior: Prior | None = (
         NullPrior() if getattr(args, "null_prior", False) else None
@@ -187,7 +260,37 @@ def handle_generate(args: argparse.Namespace) -> None:
             )
             sys.exit(1)
         prior = load_trained_neural_prior(prior_bundle)
+    realized_harmony = {}
+    harmony_prior = None
+    if experiment_plan is not None and experiment_plan.harmony:
+        from aimusic.experimental.long_form import HarmonyPrior
+        harmony_prior = HarmonyPrior(
+            NullPrior() if prior is None else prior,
+            experiment_plan, build_tonal_context(args.edo, style_config).vocabularies,
+            key=RNGKey(args.seed).derive("experimental.harmony"),
+        )
+        prior = harmony_prior
     plan_result, next_key = run_method_a(run_config, key=RNGKey(seed=args.seed), prior=prior)
+    if harmony_prior is not None:
+        realized_harmony = harmony_prior.realize_path(plan_result.path)
+    if experiment_plan is None and getattr(args, "rolling_strength", None) is not None and args.rolling_strength > 0:
+        from aimusic.experimental.long_form import LongFormPlan
+        section_names = {section.name for section in plan_result.endpoints.sections}
+        rolling_sections = ("bridge",) if "bridge" in section_names else (plan_result.endpoints.sections[-1].name,)
+        experiment_plan = LongFormPlan(
+            meter=args.meter, sections=plan_result.endpoints.sections,
+            rolling_sections=rolling_sections, rolling_strength=float(args.rolling_strength),
+        )
+    lead_generator = None
+    drum_generator = None
+    motif_trace = ()
+    if experiment_plan is not None and experiment_plan.motifs:
+        from aimusic.experimental.long_form import build_motif_lead_generator, motif_schedule
+        lead_generator = build_motif_lead_generator(experiment_plan)
+        motif_trace = motif_schedule(experiment_plan)
+    if experiment_plan is not None and experiment_plan.rolling_sections:
+        from aimusic.experimental.long_form import build_rolling_drum_generator
+        drum_generator = build_rolling_drum_generator(experiment_plan)
     score, _ = decode_path_to_score(
         plan_result.path,
         decode_config=decode_config,
@@ -195,6 +298,11 @@ def handle_generate(args: argparse.Namespace) -> None:
         edo=args.edo,
         tempo_bpm=args.tempo_bpm,
         key=next_key,
+        lead_generator=lead_generator,
+        drum_generator=drum_generator,
+        sections=plan_result.endpoints.sections,
+        scale_pitch_classes=() if experiment_plan is None else experiment_plan.scale_pitch_classes,
+        instrument_layers=() if experiment_plan is None else experiment_plan.instrument_layers,
     )
     structural_stats = _build_structural_diagnostics(
         plan_result.path,
@@ -202,19 +310,28 @@ def handle_generate(args: argparse.Namespace) -> None:
         edo=args.edo,
         sections=plan_result.endpoints.sections,
     )
+    run_config_dump = dataclasses.asdict(run_config)
+    if run_config.sections is None:
+        run_config_dump.pop("sections", None)
+    manifest_config = {
+        "run_config": run_config_dump,
+        "meter": args.meter,
+        "groove_family": args.groove_family,
+        "tempo_bpm": args.tempo_bpm,
+        "output_dir": args.out,
+        "track_instruments": _build_track_instruments(
+            args, () if experiment_plan is None else experiment_plan.instrument_layers),
+        "prior_type": "null" if isinstance(prior, NullPrior) else "configured",
+    }
+    if experiment_plan is not None:
+        manifest_config["experimental_long_form"] = {
+            "plan": dataclasses.asdict(experiment_plan),
+            "motif_schedule": [list(item) for item in motif_trace],
+            "realized_harmony": realized_harmony,
+        }
     manifest = RunManifest(
         seed=args.seed,
-        config_dump=_json_ready(
-            {
-                "run_config": run_config,
-                "meter": args.meter,
-                "groove_family": args.groove_family,
-                "tempo_bpm": args.tempo_bpm,
-                "output_dir": args.out,
-                "track_instruments": _build_track_instruments(args),
-                "prior_type": "null" if isinstance(prior, NullPrior) else "configured",
-            }
-        ),
+        config_dump=_json_ready(manifest_config),
         structural_stats=structural_stats,
         sb_stats=SBDiagnostics.from_plan(plan_result),
     )
@@ -224,7 +341,8 @@ def handle_generate(args: argparse.Namespace) -> None:
     score_path = out_dir / f"{manifest.run_id}_score.json"
     midi_path = out_dir / f"{manifest.run_id}.mid"
     manifest_path = out_dir / f"{manifest.run_id}_manifest.json"
-    track_instruments = _build_track_instruments(args)
+    track_instruments = _build_track_instruments(
+        args, () if experiment_plan is None else experiment_plan.instrument_layers)
 
     with score_path.open("w", encoding="utf-8") as f:
         json.dump(score.to_dict(), f, indent=2)
@@ -445,9 +563,15 @@ def main() -> None:
 
     gen_parser = subparsers.add_parser("generate", help="Generate a new score")
     gen_parser.add_argument("--seed", type=int, default=42)
-    gen_parser.add_argument("--beats", type=int, default=8)
-    gen_parser.add_argument("--sections", nargs="+", help="Ordered section names; enables one SB solve per section.")
+    gen_parser.add_argument("--beats", type=int, help="Explicit song length in beats; overrides --duration-minutes.")
+    gen_parser.add_argument("--duration-minutes", type=float, default=5.0, help="Target song duration when --beats is omitted (default: 5 minutes).")
+    gen_parser.add_argument("--sections", nargs="+", help="Optional section-role template; repeats and adapts to the requested length.")
     gen_parser.add_argument("--max-horizon-per-solve", type=int, help="Maximum beat transitions in any one graph/SB solve.")
+    gen_parser.add_argument("--experimental-plan-file", help="Opt-in JSON harmony and motif plan; activates section-wise SB bridges.")
+    gen_parser.add_argument("--rolling-strength", type=float, help="Override the plan's section-aware roll probability, 0..1.")
+    gen_parser.add_argument("--scale-mode", choices=("auto", "none", "major", "natural_minor", "dorian", "mixolydian"), default="auto")
+    gen_parser.add_argument("--progression-template", choices=("auto", "none", "I-V-vi-IV", "I-vi-IV-V", "vi-IV-I-V", "ii-V-I"), default="auto")
+    gen_parser.add_argument("--orchestration", choices=("auto", "off", "strings", "brass", "ensemble"), default="auto")
     gen_parser.add_argument("--edo", type=int, default=12)
     gen_parser.add_argument("--meter", choices=DEFAULT_METER_SIGNATURES, default="4/4")
     gen_parser.add_argument("--groove-family", choices=DEFAULT_GROOVE_FAMILIES, default="straight")

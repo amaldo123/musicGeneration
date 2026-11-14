@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import traceback
 import wave
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +30,7 @@ from aimusic.core.rng import RNGKey
 from aimusic.core.vocab import DEFAULT_GROOVE_FAMILIES, DEFAULT_METER_SIGNATURES
 from aimusic.decode import decode_path_to_score
 from aimusic.planning.plans import MethodARunConfig, run_method_a
+from aimusic.scoring.priors import NullPrior
 from aimusic.render import render_midi
 from aimusic.render.midi_render import TrackInstrumentConfig
 from aimusic.theory.edo import EDO
@@ -73,6 +74,11 @@ class GenerationParams:
     lead_program: int
     drum_track: list[str]
     section_wise: bool = True
+    experimental_plan_file: str = ""
+    rolling_strength: float = 0.42
+    scale_mode: str = "auto"
+    progression_template: str = "auto"
+    orchestration: str = "auto"
 
 
 @dataclass(frozen=True)
@@ -164,6 +170,12 @@ def _normalize_inputs(
     lead_program: Any,
     drum_track: list[str],
     section_wise: bool = True,
+    experimental_plan_file: str = "",
+    rolling_strength: Any = 0.42,
+    duration_minutes: Any = 5.0,
+    scale_mode: str = "auto",
+    progression_template: str = "auto",
+    orchestration: str = "auto",
 ) -> GenerationParams:
     meter = str(meter).strip()
     groove_family = str(groove_family).strip()
@@ -182,13 +194,21 @@ def _normalize_inputs(
             f"{', '.join(supported_rendering_names)}."
         )
 
+    tempo_value = _as_positive_float("tempo bpm", tempo_bpm)
+    if beats not in (None, ""):
+        resolved_beats = _as_int("beats", beats, minimum=1)
+    else:
+        from aimusic.experimental.long_form import beats_for_duration
+        resolved_beats = beats_for_duration(
+            _as_positive_float("duration minutes", duration_minutes), tempo_value, meter
+        )
     return GenerationParams(
         seed=_as_int("seed", seed),
-        beats=_as_int("beats", beats, minimum=1),
+        beats=resolved_beats,
         edo=_as_int("edo", edo, minimum=1),
         meter=meter,
         groove_family=groove_family,
-        tempo_bpm=_as_positive_float("tempo bpm", tempo_bpm),
+        tempo_bpm=tempo_value,
         sample_path=bool(sample_path),
         drum_density=_as_unit_float("drum density", drum_density),
         bass_density=_as_unit_float("bass density", bass_density),
@@ -201,6 +221,11 @@ def _normalize_inputs(
         lead_program=_as_int("lead program", lead_program, minimum=0, maximum=127),
         drum_track=drum_track,
         section_wise=bool(section_wise),
+        experimental_plan_file=str(experimental_plan_file or "").strip(),
+        rolling_strength=_as_unit_float("rolling strength", rolling_strength),
+        scale_mode=str(scale_mode),
+        progression_template=str(progression_template),
+        orchestration=str(orchestration),
     )
 
 
@@ -224,20 +249,46 @@ def _build_track_instruments(params: GenerationParams) -> dict[str, TrackInstrum
 
 
 def _generate_artifacts(params: GenerationParams) -> GeneratedArtifacts:
-    if params.section_wise and params.beats < len(DEFAULT_SECTION_NAMES):
-        raise ValueError(
-            "Section-wise planning needs at least 4 beats for intro/theme/bridge/return. "
-            "Increase beats or turn off section-wise planning."
-        )
+    experiment_plan = None
+    if params.experimental_plan_file:
+        from aimusic.experimental.long_form import LongFormPlan
+        plan_path = Path(params.experimental_plan_file)
+        if not plan_path.exists():
+            raise ValueError(f"Long-form plan does not exist: {plan_path}")
+        experiment_plan = LongFormPlan.from_dict(
+            json.loads(plan_path.read_text(encoding="utf-8")), total_beats=params.beats
+        ).with_bounded_sections()
+        if experiment_plan.meter != params.meter:
+            raise ValueError(f"Plan meter {experiment_plan.meter} does not match UI meter {params.meter}.")
+        rolling_sections = experiment_plan.rolling_sections
+        if params.rolling_strength > 0 and not rolling_sections:
+            rolling_sections = ("bridge",) if "bridge" in {s.name for s in experiment_plan.sections} else (
+                experiment_plan.sections[-1].name,
+            )
+        experiment_plan = replace(experiment_plan, rolling_sections=rolling_sections,
+                                  rolling_strength=params.rolling_strength)
     style_config = StyleConfig(
         allowed_meters=(params.meter,),
         groove_families=(params.groove_family,),
     )
+    if experiment_plan is None:
+        from aimusic.experimental.long_form import generate_automatic_plan
+        from aimusic.core.vocab import build_tonal_context
+        experiment_plan = generate_automatic_plan(
+            total_beats=params.beats, meter=params.meter, seed=params.seed,
+            vocabularies=build_tonal_context(params.edo, style_config).vocabularies,
+            rolling_strength=params.rolling_strength,
+            scale_mode=params.scale_mode,
+            progression_template=params.progression_template,
+            orchestration=params.orchestration,
+        )
     decode_config = DecodeConfig(
         drum_density=params.drum_density,
         bass_density=params.bass_density,
         comping_density=params.comping_density,
         lead_density=params.lead_density,
+        # Track-local RNG streams avoid synchronizing the bass and drums rests.
+        deterministic_activation=False,
     )
     run_config = MethodARunConfig(
         total_beats=params.beats,
@@ -247,13 +298,45 @@ def _generate_artifacts(params: GenerationParams) -> GeneratedArtifacts:
         decode_config=decode_config,
         edo=params.edo,
         plan_config=PlanConfig(
-            sectioning_strategy=(SectioningStrategy.SECTION_WISE if params.section_wise
+            sectioning_strategy=(SectioningStrategy.SECTION_WISE if params.section_wise or experiment_plan
                                  else SectioningStrategy.SINGLE_PASS),
-            section_names=DEFAULT_SECTION_NAMES if params.section_wise else (),
+            section_names=(tuple(s.name for s in experiment_plan.sections)
+                           if experiment_plan is not None else
+                           (DEFAULT_SECTION_NAMES if params.section_wise else ())),
         ),
+        sections=None if experiment_plan is None else experiment_plan.sections,
     )
 
-    plan_result, next_key = run_method_a(run_config, key=RNGKey(seed=params.seed))
+    prior = None
+    harmony_prior = None
+    if experiment_plan is not None and experiment_plan.harmony:
+        from aimusic.experimental.long_form import HarmonyPrior
+        from aimusic.core.vocab import build_tonal_context
+        harmony_prior = HarmonyPrior(
+            NullPrior(), experiment_plan,
+            build_tonal_context(params.edo, style_config).vocabularies,
+            key=RNGKey(params.seed).derive("experimental.harmony"),
+        )
+        prior = harmony_prior
+    plan_result, next_key = run_method_a(run_config, key=RNGKey(seed=params.seed), prior=prior)
+    realized_harmony = ({} if harmony_prior is None
+                        else harmony_prior.realize_path(plan_result.path))
+    if experiment_plan is None and params.rolling_strength > 0:
+        from aimusic.experimental.long_form import LongFormPlan
+        section_names = {section.name for section in plan_result.endpoints.sections}
+        rolling_sections = ("bridge",) if "bridge" in section_names else (plan_result.endpoints.sections[-1].name,)
+        experiment_plan = LongFormPlan(
+            meter=params.meter, sections=plan_result.endpoints.sections,
+            rolling_sections=rolling_sections, rolling_strength=params.rolling_strength,
+        )
+    lead_generator = None
+    drum_generator = None
+    if experiment_plan is not None and experiment_plan.motifs:
+        from aimusic.experimental.long_form import build_motif_lead_generator
+        lead_generator = build_motif_lead_generator(experiment_plan)
+    if experiment_plan is not None and experiment_plan.rolling_sections:
+        from aimusic.experimental.long_form import build_rolling_drum_generator
+        drum_generator = build_rolling_drum_generator(experiment_plan)
     score, _ = decode_path_to_score(
         plan_result.path,
         decode_config=decode_config,
@@ -261,6 +344,11 @@ def _generate_artifacts(params: GenerationParams) -> GeneratedArtifacts:
         edo=params.edo,
         tempo_bpm=params.tempo_bpm,
         key=next_key,
+        lead_generator=lead_generator,
+        drum_generator=drum_generator,
+        sections=plan_result.endpoints.sections,
+        scale_pitch_classes=experiment_plan.scale_pitch_classes,
+        instrument_layers=experiment_plan.instrument_layers,
     )
     structural_stats = _build_structural_diagnostics(
         plan_result.path,
@@ -269,20 +357,30 @@ def _generate_artifacts(params: GenerationParams) -> GeneratedArtifacts:
         sections=plan_result.endpoints.sections,
     )
     track_instruments = _build_track_instruments(params)
+    for layer in experiment_plan.instrument_layers:
+        track_instruments.setdefault(layer.track_name.strip().lower(),
+                                     TrackInstrumentConfig(program=layer.program))
+    run_config_dump = _json_ready(run_config)
+    if run_config.sections is None:
+        run_config_dump.pop("sections", None)
+    manifest_config = {
+        "run_config": run_config_dump,
+        "meter": params.meter,
+        "groove_family": params.groove_family,
+        "tempo_bpm": params.tempo_bpm,
+        "output_dir": str(OUTPUT_DIR),
+        "pitch_bend_range": params.pitch_bend_range,
+        "rendering_method": params.rendering_method,
+        "track_instruments": track_instruments,
+    }
+    if experiment_plan is not None:
+        manifest_config["experimental_long_form"] = {
+            "plan": _json_ready(experiment_plan),
+            "realized_harmony": realized_harmony,
+        }
     manifest = RunManifest(
         seed=params.seed,
-        config_dump=_json_ready(
-            {
-                "run_config": run_config,
-                "meter": params.meter,
-                "groove_family": params.groove_family,
-                "tempo_bpm": params.tempo_bpm,
-                "output_dir": str(OUTPUT_DIR),
-                "pitch_bend_range": params.pitch_bend_range,
-                "rendering_method": params.rendering_method,
-                "track_instruments": track_instruments,
-            }
-        ),
+        config_dump=_json_ready(manifest_config),
         structural_stats=structural_stats,
         sb_stats=SBDiagnostics.from_plan(plan_result),
     )
@@ -865,6 +963,12 @@ def generate_music(
     lead_program: Any,
     drum_track: list[str],
     section_wise: bool = True,
+    experimental_plan_file: str = "",
+    rolling_strength: Any = 0.42,
+    duration_minutes: Any = 5.0,
+    scale_mode: str = "auto",
+    progression_template: str = "auto",
+    orchestration: str = "auto",
 ) -> tuple[
     str,
     dict[str, Any],
@@ -894,6 +998,12 @@ def generate_music(
             lead_program,
             drum_track,
             section_wise,
+            experimental_plan_file,
+            rolling_strength,
+            duration_minutes,
+            scale_mode,
+            progression_template,
+            orchestration,
         )
         artifacts = _generate_artifacts(params)
         summary = _score_summary(artifacts.score_path, artifacts.manifest_path)
@@ -960,10 +1070,45 @@ with gr.Blocks(title="MIDI Generator", fill_height=True) as demo:
     with gr.Row(equal_height=False):
         with gr.Column(scale=0):
             seed = gr.Number(label="seed", value=11, precision=0)
-            beats = gr.Number(label="beats", value=16, precision=0)
+            beats = gr.Number(
+                label="beat override (optional)", value=None, precision=0,
+                info="Leave blank to target the duration below; the count rounds up to a full bar.",
+            )
+            duration_minutes = gr.Number(
+                label="target duration (minutes)", value=5.0, precision=1,
+                info="Default target is at least five minutes; an explicit beat override takes precedence.",
+            )
             section_wise = gr.Checkbox(
                 label="Use section-wise planning", value=True,
-                info="Intro / theme / bridge / return. Turn off for single-pass planning.",
+                interactive=False,
+                info=("Adaptive bounded sections keep long generations tractable. The seeded form "
+                      "sets tension arcs, chord candidates, and motif returns; tension shapes "
+                      "note activity, velocity, and expression across tracks."),
+            )
+            experimental_plan_file = gr.Textbox(
+                label="Long-form plan JSON path (optional)", value="",
+                placeholder="config/experimental-long-form-example.json",
+            )
+            rolling_strength = gr.Slider(
+                label="Bridge / bar-end roll strength", minimum=0, maximum=1,
+                step=0.01, value=0.42,
+                info=("Adds extra subdivided drum hits on the final beat of bars in development, "
+                      "bridge, and return sections. Section and realized tension scale roll chance "
+                      "and accent; the base groove remains active. Set 0 to disable."),
+            )
+            scale_mode = gr.Dropdown(
+                label="Melody scale", choices=["auto", "none", "major", "natural_minor", "dorian", "mixolydian"],
+                value="auto", info="Scale-aware melody and diatonic chord pool; auto selects by seed.",
+            )
+            progression_template = gr.Dropdown(
+                label="Chord progression preference",
+                choices=["auto", "none", "I-V-vi-IV", "I-vi-IV-V", "vi-IV-I-V", "ii-V-I"],
+                value="auto", info="Soft preference in the harmony prior, not a fixed chord script.",
+            )
+            orchestration = gr.Dropdown(
+                label="Dynamic added instruments", choices=["auto", "off", "strings", "brass", "ensemble"],
+                value="auto",
+                info="Auto layers sustained strings under section builds and adds brass accents near peaks.",
             )
             edo = gr.Number(label="edo", value=12, precision=0)
             meter = gr.Dropdown(
@@ -1066,6 +1211,12 @@ with gr.Blocks(title="MIDI Generator", fill_height=True) as demo:
             lead_program,
             drum_track,
             section_wise,
+            experimental_plan_file,
+            rolling_strength,
+            duration_minutes,
+            scale_mode,
+            progression_template,
+            orchestration,
         ],
         outputs=[
             dashboard,
