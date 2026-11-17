@@ -2,6 +2,8 @@ import argparse
 import dataclasses
 import importlib
 import json
+import secrets
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Iterable
@@ -126,11 +128,19 @@ def _parse_track_program(value: str) -> tuple[str, int]:
     return track_name.strip(), program
 
 
+def _git_revision() -> str | None:
+    try:
+        res = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True)
+        return res.stdout.strip() or None
+    except Exception:
+        return None
+
+
 def _build_track_instruments(args: argparse.Namespace, instrument_layers=()) -> dict[str, TrackInstrumentConfig]:
     instruments: dict[str, TrackInstrumentConfig] = {}
-    for track_name, program in args.track_program:
+    for track_name, program in getattr(args, "track_program", ()):
         instruments[track_name.strip().lower()] = TrackInstrumentConfig(program=program)
-    for track_name in args.drum_track:
+    for track_name in getattr(args, "drum_track", ()):
         normalized = track_name.strip().lower()
         existing = instruments.get(normalized)
         instruments[normalized] = TrackInstrumentConfig(
@@ -140,11 +150,28 @@ def _build_track_instruments(args: argparse.Namespace, instrument_layers=()) -> 
     for layer in instrument_layers:
         instruments.setdefault(layer.track_name.strip().lower(),
                                TrackInstrumentConfig(program=layer.program))
+    if getattr(args, "composer", "legacy") == "layered":
+        from aimusic.compose.palettes import resolve_palette
+        palette = resolve_palette(
+            getattr(args, "preset", "auto"),
+            groove_family=getattr(args, "groove_family", "straight"),
+            seed=getattr(args, "seed", 42) or 42,
+        )
+        for inst in palette.instruments:
+            name = inst.name.strip().lower()
+            if name not in instruments:
+                instruments[name] = TrackInstrumentConfig(
+                    program=None if name == "drums" else inst.gm_program,
+                    is_drum=(name == "drums"),
+                )
     return instruments
 
 
 def handle_generate(args: argparse.Namespace) -> None:
     """Run the current Method A pipeline and export score, MIDI, and manifest artifacts."""
+    if getattr(args, "seed", None) is None:
+        args.seed = secrets.randbits(31)
+        print(f"seed={args.seed}")
     rolling_override = getattr(args, "rolling_strength", None)
     if rolling_override is not None and not 0.0 <= rolling_override <= 1.0:
         print("Error: --rolling-strength must be in [0, 1].", file=sys.stderr)
@@ -222,10 +249,12 @@ def handle_generate(args: argparse.Namespace) -> None:
         # aligning on the same fixed beat-index activation value.
         deterministic_activation=False,
     )
+    is_layered = (getattr(args, "composer", "legacy") == "layered")
+    use_sampling = (not getattr(args, "use_map", False)) if is_layered else getattr(args, "sample_path", False)
     run_config = MethodARunConfig(
         total_beats=args.beats,
         seed=args.seed,
-        use_sampling=args.sample_path,
+        use_sampling=use_sampling,
         style_config=style_config,
         decode_config=decode_config,
         prior_weights=PriorWeights(
@@ -291,6 +320,18 @@ def handle_generate(args: argparse.Namespace) -> None:
     if experiment_plan is not None and experiment_plan.rolling_sections:
         from aimusic.experimental.long_form import build_rolling_drum_generator
         drum_generator = build_rolling_drum_generator(experiment_plan)
+    composer_diag: dict[str, Any] = {}
+    from aimusic.compose.types import ComposerConfig
+    composer_cfg = ComposerConfig(
+        preset=getattr(args, "preset", "auto"),
+        temperature=float(getattr(args, "temperature", 1.0)),
+        novelty=float(getattr(args, "novelty", 0.5)),
+        layers=int(getattr(args, "layers", 6)),
+        phrase_bars=int(getattr(args, "phrase_bars", 4)),
+        drafts=int(getattr(args, "drafts", 4)),
+        humanize=float(getattr(args, "humanize", 0.6)),
+        map_path=bool(getattr(args, "use_map", False)),
+    )
     score, _ = decode_path_to_score(
         plan_result.path,
         decode_config=decode_config,
@@ -303,7 +344,13 @@ def handle_generate(args: argparse.Namespace) -> None:
         sections=plan_result.endpoints.sections,
         scale_pitch_classes=() if experiment_plan is None else experiment_plan.scale_pitch_classes,
         instrument_layers=() if experiment_plan is None else experiment_plan.instrument_layers,
+        composer=getattr(args, "composer", "legacy"),
+        composer_config=composer_cfg,
+        composer_diagnostics=composer_diag,
     )
+    last_toff = max((e.toff for e in score.note_events), default=0)
+    score_duration_seconds = round((last_toff / 480.0) * (60.0 / args.tempo_bpm), 3)
+
     structural_stats = _build_structural_diagnostics(
         plan_result.path,
         plan_result.vocabularies,
@@ -322,7 +369,22 @@ def handle_generate(args: argparse.Namespace) -> None:
         "track_instruments": _build_track_instruments(
             args, () if experiment_plan is None else experiment_plan.instrument_layers),
         "prior_type": "null" if isinstance(prior, NullPrior) else "configured",
+        "composer": getattr(args, "composer", "legacy"),
+        "score_duration_seconds": score_duration_seconds,
+        "git_revision": _git_revision(),
+        "composer_options": {
+            "preset": getattr(args, "preset", "auto"),
+            "temperature": getattr(args, "temperature", 1.0),
+            "novelty": getattr(args, "novelty", 0.5),
+            "layers": getattr(args, "layers", 6),
+            "phrase_bars": getattr(args, "phrase_bars", 4),
+            "drafts": getattr(args, "drafts", 4),
+            "humanize": getattr(args, "humanize", 0.6),
+            "use_map": getattr(args, "use_map", False),
+        },
     }
+    if composer_diag:
+        manifest_config["composer_diagnostics"] = composer_diag
     if experiment_plan is not None:
         manifest_config["experimental_long_form"] = {
             "plan": dataclasses.asdict(experiment_plan),
@@ -334,6 +396,9 @@ def handle_generate(args: argparse.Namespace) -> None:
         config_dump=_json_ready(manifest_config),
         structural_stats=structural_stats,
         sb_stats=SBDiagnostics.from_plan(plan_result),
+        score_duration_seconds=score_duration_seconds,
+        git_revision=_git_revision(),
+        composer=getattr(args, "composer", "legacy"),
     )
 
     out_dir = Path(args.out)
@@ -562,7 +627,16 @@ def main() -> None:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     gen_parser = subparsers.add_parser("generate", help="Generate a new score")
-    gen_parser.add_argument("--seed", type=int, default=42)
+    gen_parser.add_argument("--seed", type=int, default=None)
+    gen_parser.add_argument("--composer", choices=("legacy", "layered"), default="layered")
+    gen_parser.add_argument("--preset", choices=("rock", "chamber", "electronic", "jazz", "auto"), default="auto")
+    gen_parser.add_argument("--temperature", type=float, default=1.0)
+    gen_parser.add_argument("--novelty", type=float, default=0.5)
+    gen_parser.add_argument("--layers", type=int, default=6)
+    gen_parser.add_argument("--phrase-bars", type=int, choices=(2, 4), default=4)
+    gen_parser.add_argument("--drafts", type=int, default=4)
+    gen_parser.add_argument("--humanize", type=float, default=0.6)
+    gen_parser.add_argument("--map", dest="use_map", action="store_true", default=False)
     gen_parser.add_argument("--beats", type=int, help="Explicit song length in beats; overrides --duration-minutes.")
     gen_parser.add_argument("--duration-minutes", type=float, default=5.0, help="Target song duration when --beats is omitted (default: 5 minutes).")
     gen_parser.add_argument("--sections", nargs="+", help="Optional section-role template; repeats and adapts to the requested length.")

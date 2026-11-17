@@ -135,6 +135,18 @@ class TrackGenerator(Protocol[DecoderStateT]):
         ...
 
 
+def interpolate_arc(arc: Sequence[float], position: float) -> float:
+    """Interpolate a value along a tension arc for a normalized position in [0, 1]."""
+    if not arc:
+        return 0.5
+    if len(arc) == 1:
+        return float(arc[0])
+    scaled = position * (len(arc) - 1)
+    left = math.floor(scaled)
+    fraction = scaled - left
+    return float(arc[left] * (1.0 - fraction) + arc[min(left + 1, len(arc) - 1)] * fraction)
+
+
 def _build_windows(states: Sequence[BeatState],
                    sections: Optional[Sequence[object]] = None,
                    scale_pitch_classes: Sequence[int] = ()) -> Tuple[BeatWindow, ...]:
@@ -148,26 +160,16 @@ def _build_windows(states: Sequence[BeatState],
         target_tension = None
         track_tensions = []
         if section is not None:
+            span = max(1, section.end_time - section.start_time - 1)
+            position = (beat_index - section.start_time) / span
             arc = tuple(section.target_tension_arc)
             if arc:
-                position = (beat_index - section.start_time) / max(1, section.end_time - section.start_time - 1)
-                scaled = position * (len(arc) - 1)
-                left = math.floor(scaled)
-                fraction = scaled - left
-                target_tension = float(arc[left] * (1.0 - fraction)
-                                       + arc[min(left + 1, len(arc) - 1)] * fraction)
+                target_tension = interpolate_arc(arc, position)
             for track_name, track_arc in getattr(section, "track_tension_arcs", ()):
-                arc = tuple(track_arc)
-                if not arc:
+                t_arc = tuple(track_arc)
+                if not t_arc:
                     continue
-                scaled = position * (len(arc) - 1)
-                left = math.floor(scaled)
-                fraction = scaled - left
-                track_tensions.append((
-                    track_name,
-                    float(arc[left] * (1.0 - fraction)
-                          + arc[min(left + 1, len(arc) - 1)] * fraction),
-                ))
+                track_tensions.append((track_name, interpolate_arc(t_arc, position)))
         windows.append(
             BeatWindow(
                 beat_index=beat_index,
@@ -931,12 +933,33 @@ def decode_path_to_score(
     sections: Optional[Sequence[object]] = None,
     scale_pitch_classes: Sequence[int] = (),
     instrument_layers: Sequence[object] = (),
+    composer: str = "legacy",
+    composer_config: Optional[Any] = None,
+    composer_diagnostics: Optional[dict[str, Any]] = None,
 ) -> tuple[Score, RNGKey]:
     """Decode a BeatState path into a multi-track symbolic score."""
     if not isinstance(key, RNGKey):
         raise TypeError("key must be an RNGKey.")
     validate_vocabulary_compatibility(vocabularies, edo)
     states = _decode_states(path, include_terminal_state=include_terminal_state)
+
+    if composer == "layered":
+        from aimusic.compose import compose_score
+        from aimusic.compose.types import ComposerConfig
+        c_cfg = composer_config if isinstance(composer_config, ComposerConfig) else ComposerConfig()
+        score, diag = compose_score(
+            states,
+            key=key,
+            vocabularies=vocabularies,
+            sections=sections,
+            cfg=c_cfg,
+            edo=edo,
+            ticks_per_beat=ticks_per_beat,
+            tempo_bpm=tempo_bpm,
+        )
+        if composer_diagnostics is not None and isinstance(composer_diagnostics, dict):
+            composer_diagnostics.update(diag)
+        return score, key.next_key()
     resolved_decode = DecodeConfig() if decode_config is None else decode_config
     track_keys, next_key = allocate_named_keys(
         key, ("decoder.comping", "decoder.bass", "decoder.lead", "decoder.drums")

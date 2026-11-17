@@ -28,6 +28,7 @@ MANIFEST
 
 # generated outputs
 outputs/
+powershell.cmd
 
 # PyInstaller
 #  Used by Reinter to bundle python into a single executable

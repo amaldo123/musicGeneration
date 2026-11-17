@@ -128,10 +128,13 @@ class RunManifest:
     timestamp: float = field(default_factory=time.time)
     version: str = "0.1.0"
     tension_model_version: str = TENSION_MODEL_VERSION
+    score_duration_seconds: Any = None
+    git_revision: Any = None
+    composer: Any = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Converts the manifest to a JSON-serializable dictionary."""
-        return {
+        data = {
             "run_id": self.run_id,
             "timestamp": self.timestamp,
             "version": self.version,
@@ -139,5 +142,12 @@ class RunManifest:
             "seed": self.seed,
             "config": self.config_dump,
             "structure": self.structural_stats.to_dict(),
-            "sb_stats": self.sb_stats.to_dict()
+            "sb_stats": self.sb_stats.to_dict(),
         }
+        if self.score_duration_seconds is not None:
+            data["score_duration_seconds"] = self.score_duration_seconds
+        if self.git_revision is not None:
+            data["git_revision"] = self.git_revision
+        if self.composer is not None:
+            data["composer"] = self.composer
+        return data

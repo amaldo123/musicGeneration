@@ -79,6 +79,12 @@ class GenerationParams:
     scale_mode: str = "auto"
     progression_template: str = "auto"
     orchestration: str = "auto"
+    composer: str = "layered"
+    preset: str = "auto"
+    temperature: float = 1.0
+    novelty: float = 0.5
+    layers: int = 6
+    humanize: float = 0.6
 
 
 @dataclass(frozen=True)
@@ -176,6 +182,12 @@ def _normalize_inputs(
     scale_mode: str = "auto",
     progression_template: str = "auto",
     orchestration: str = "auto",
+    composer: str = "layered",
+    preset: str = "auto",
+    temperature: Any = 1.0,
+    novelty: Any = 0.5,
+    layers: Any = 6,
+    humanize: Any = 0.6,
 ) -> GenerationParams:
     meter = str(meter).strip()
     groove_family = str(groove_family).strip()
@@ -197,6 +209,11 @@ def _normalize_inputs(
     tempo_value = _as_positive_float("tempo bpm", tempo_bpm)
     if beats not in (None, ""):
         resolved_beats = _as_int("beats", beats, minimum=1)
+        if "/" in meter:
+            numerator, _ = meter.split("/", 1)
+            if numerator.isdigit() and int(numerator) > 0:
+                beats_per_bar = int(numerator)
+                resolved_beats = math.ceil(resolved_beats / beats_per_bar) * beats_per_bar
     else:
         from aimusic.experimental.long_form import beats_for_duration
         resolved_beats = beats_for_duration(
@@ -226,6 +243,12 @@ def _normalize_inputs(
         scale_mode=str(scale_mode),
         progression_template=str(progression_template),
         orchestration=str(orchestration),
+        composer=str(composer).strip(),
+        preset=str(preset).strip(),
+        temperature=_as_positive_float("composer temperature", temperature),
+        novelty=_as_unit_float("composer novelty", novelty),
+        layers=_as_int("composer layers", layers, minimum=1, maximum=12),
+        humanize=_as_unit_float("composer humanize", humanize),
     )
 
 
@@ -245,6 +268,20 @@ def _build_track_instruments(params: GenerationParams) -> dict[str, TrackInstrum
             program=None if existing is None else existing.program,
             is_drum=True,
         )
+    if getattr(params, "composer", "legacy") == "layered":
+        from aimusic.compose.palettes import resolve_palette
+        palette = resolve_palette(
+            getattr(params, "preset", "auto"),
+            groove_family=getattr(params, "groove_family", "straight"),
+            seed=getattr(params, "seed", 42) or 42,
+        )
+        for inst in palette.instruments:
+            name = inst.name.strip().lower()
+            if name not in instruments:
+                instruments[name] = TrackInstrumentConfig(
+                    program=None if name == "drums" else inst.gm_program,
+                    is_drum=(name == "drums"),
+                )
     return instruments
 
 
@@ -337,6 +374,17 @@ def _generate_artifacts(params: GenerationParams) -> GeneratedArtifacts:
     if experiment_plan is not None and experiment_plan.rolling_sections:
         from aimusic.experimental.long_form import build_rolling_drum_generator
         drum_generator = build_rolling_drum_generator(experiment_plan)
+    composer_cfg = None
+    composer_diag: dict[str, Any] = {}
+    if getattr(params, "composer", "legacy") == "layered":
+        from aimusic.compose.types import ComposerConfig
+        composer_cfg = ComposerConfig(
+            preset=getattr(params, "preset", "auto"),
+            temperature=float(getattr(params, "temperature", 1.0)),
+            novelty=float(getattr(params, "novelty", 0.5)),
+            layers=int(getattr(params, "layers", 6)),
+            humanize=float(getattr(params, "humanize", 0.6)),
+        )
     score, _ = decode_path_to_score(
         plan_result.path,
         decode_config=decode_config,
@@ -349,7 +397,13 @@ def _generate_artifacts(params: GenerationParams) -> GeneratedArtifacts:
         sections=plan_result.endpoints.sections,
         scale_pitch_classes=experiment_plan.scale_pitch_classes,
         instrument_layers=experiment_plan.instrument_layers,
+        composer=getattr(params, "composer", "legacy"),
+        composer_config=composer_cfg,
+        composer_diagnostics=composer_diag,
     )
+    last_toff = max((e.toff for e in score.note_events), default=0)
+    score_duration_seconds = round((last_toff / 480.0) * (60.0 / params.tempo_bpm), 3)
+
     structural_stats = _build_structural_diagnostics(
         plan_result.path,
         plan_result.vocabularies,
@@ -372,6 +426,8 @@ def _generate_artifacts(params: GenerationParams) -> GeneratedArtifacts:
         "pitch_bend_range": params.pitch_bend_range,
         "rendering_method": params.rendering_method,
         "track_instruments": track_instruments,
+        "composer": getattr(params, "composer", "legacy"),
+        "score_duration_seconds": score_duration_seconds,
     }
     if experiment_plan is not None:
         manifest_config["experimental_long_form"] = {
@@ -383,6 +439,8 @@ def _generate_artifacts(params: GenerationParams) -> GeneratedArtifacts:
         config_dump=_json_ready(manifest_config),
         structural_stats=structural_stats,
         sb_stats=SBDiagnostics.from_plan(plan_result),
+        score_duration_seconds=score_duration_seconds,
+        composer=getattr(params, "composer", "legacy"),
     )
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -969,6 +1027,12 @@ def generate_music(
     scale_mode: str = "auto",
     progression_template: str = "auto",
     orchestration: str = "auto",
+    composer: str = "layered",
+    preset: str = "auto",
+    temperature: Any = 1.0,
+    novelty: Any = 0.5,
+    layers: Any = 6,
+    humanize: Any = 0.6,
 ) -> tuple[
     str,
     dict[str, Any],
@@ -1004,6 +1068,12 @@ def generate_music(
             scale_mode,
             progression_template,
             orchestration,
+            composer,
+            preset,
+            temperature,
+            novelty,
+            layers,
+            humanize,
         )
         artifacts = _generate_artifacts(params)
         summary = _score_summary(artifacts.score_path, artifacts.manifest_path)
@@ -1129,6 +1199,44 @@ with gr.Blocks(title="MIDI Generator", fill_height=True) as demo:
                 choices=[method.name for method in MicrotonalRendering],
                 value=MicrotonalRendering.MPE.name,
             )
+            composer = gr.Dropdown(
+                label="composer decoder",
+                choices=["layered", "legacy"],
+                value="layered",
+                info="Layered composer implements ADR-007 phrase-level arrangement with multi-instrument palettes.",
+            )
+            preset = gr.Dropdown(
+                label="composer preset",
+                choices=["auto", "rock", "chamber", "electronic", "jazz"],
+                value="auto",
+            )
+            temperature = gr.Slider(
+                label="composer temperature",
+                minimum=0.3,
+                maximum=1.5,
+                step=0.05,
+                value=1.0,
+            )
+            novelty = gr.Slider(
+                label="composer novelty",
+                minimum=0.0,
+                maximum=1.0,
+                step=0.05,
+                value=0.5,
+            )
+            layers = gr.Number(
+                label="composer max layers",
+                value=6,
+                precision=0,
+            )
+            humanize = gr.Slider(
+                label="composer humanize",
+                minimum=0.0,
+                maximum=1.0,
+                step=0.05,
+                value=0.6,
+                info="0.0 = tick-exact; >0 applies micro-timing jitter, swing, strum, and velocity dynamics.",
+            )
 
         with gr.Column(scale=2):
             with gr.Row(equal_height=True):
@@ -1217,6 +1325,12 @@ with gr.Blocks(title="MIDI Generator", fill_height=True) as demo:
             scale_mode,
             progression_template,
             orchestration,
+            composer,
+            preset,
+            temperature,
+            novelty,
+            layers,
+            humanize,
         ],
         outputs=[
             dashboard,
