@@ -5,10 +5,73 @@ All features default to off, producing byte-identical output to before.
 """
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Optional, Sequence
 
 from aimusic.core.core_types import BeatState, NoteEvent, Score
+from aimusic.core.rng import RNGKey, choice
 from aimusic.decode import DEFAULT_TICKS_PER_BEAT, _cleanup_events
+
+# Small table of rhythm patterns per subdivision: [1, 0, ...] on/off values.
+RHYTHM_PATTERNS: dict[int, dict[str, list[list[int]]]] = {
+    1: {
+        "off": [[1]],
+        "low": [[1]],
+        "high": [[1]],
+    },
+    2: {
+        "off": [[1, 1]],
+        "low": [
+            [1, 1],
+            [1, 0],
+        ],
+        "high": [
+            [1, 1],
+            [1, 0],
+            [0, 1],
+        ],
+    },
+    4: {
+        "off": [[1, 1, 1, 1]],
+        "low": [
+            [1, 1, 1, 1],
+            [1, 0, 1, 0],
+            [1, 0, 1, 1],
+            [1, 1, 0, 1],
+        ],
+        "high": [
+            [1, 1, 1, 1],
+            [1, 0, 1, 0],
+            [1, 0, 1, 1],
+            [1, 1, 0, 1],
+            [1, 0, 0, 1],
+            [0, 1, 0, 1],
+            [1, 1, 0, 0],
+            [0, 0, 1, 1],
+        ],
+    },
+}
+
+
+def pick_rhythm_pattern(
+    subdivision: int,
+    variety: str = "off",
+    *,
+    key: Optional[RNGKey] = None,
+    beat_index: int = 0,
+) -> list[int]:
+    """Pick a rhythm pattern for a beat from the pattern library."""
+    if variety not in ("off", "low", "high"):
+        raise ValueError(f"rhythm_variety must be 'off', 'low', or 'high'; got {variety}")
+    if subdivision not in (1, 2, 4):
+        raise ValueError(f"subdivision must be 1, 2, or 4; got {subdivision}")
+
+    patterns = RHYTHM_PATTERNS[subdivision].get(variety, [[1] * subdivision])
+    if variety == "off" or key is None or len(patterns) == 1:
+        return patterns[0]
+
+    beat_key = key.derive(f"rhythm.beat_{beat_index}")
+    pattern, _ = choice(beat_key, patterns)
+    return pattern
 
 
 def get_subbeat_slots(
@@ -36,14 +99,18 @@ def apply_subdivision(
     path: Sequence[BeatState],
     *,
     subdivision: int = 1,
+    rhythm_variety: str = "off",
+    key: Optional[RNGKey] = None,
     ticks_per_beat: int = DEFAULT_TICKS_PER_BEAT,
 ) -> Score:
-    """Apply sub-beat grid subdivision to note onsets inside each beat.
+    """Apply sub-beat grid subdivision and rhythm patterns inside each beat.
 
-    When subdivision == 1 (today's behavior), returns the score unchanged.
-    When subdivision in (2, 4), places notes from each beat at the finer sub-slot positions.
+    When subdivision == 1 and rhythm_variety == "off" (today's behavior),
+    returns the score unchanged.
+    When subdivision in (2, 4) or rhythm_variety in ("low", "high"), places notes
+    at the sub-slots chosen by the rhythm pattern library.
     """
-    if subdivision == 1:
+    if subdivision == 1 and rhythm_variety == "off":
         return score
 
     if subdivision not in (1, 2, 4):
@@ -71,14 +138,23 @@ def apply_subdivision(
         if not orig_events:
             continue
 
+        pattern = pick_rhythm_pattern(
+            subdivision,
+            variety=rhythm_variety,
+            key=key,
+            beat_index=b_idx,
+        )
+
         # Extract unique note expressions per track and pitch for this beat
         unique_notes: dict[tuple[str, int], NoteEvent] = {}
         for ev in orig_events:
-            key = (ev.track, ev.h)
-            if key not in unique_notes:
-                unique_notes[key] = ev
+            note_key = (ev.track, ev.h)
+            if note_key not in unique_notes:
+                unique_notes[note_key] = ev
 
-        for slot_onset in slots:
+        for s_idx, slot_onset in enumerate(slots):
+            if s_idx < len(pattern) and not pattern[s_idx]:
+                continue
             for ev in unique_notes.values():
                 dur = min(ev.toff - ev.ton, slot_ticks)
                 if dur <= 0:
@@ -106,17 +182,21 @@ def apply_arrangement(
     path: Sequence[BeatState],
     *,
     subdivision: int = 1,
+    rhythm_variety: str = "off",
+    key: Optional[RNGKey] = None,
     ticks_per_beat: int = DEFAULT_TICKS_PER_BEAT,
 ) -> Score:
     """Single dispatch point for arrangement features.
 
-    When all flags are off / default (subdivision=1), returns score unchanged.
+    When all flags are off / default, returns score unchanged.
     """
-    if subdivision != 1:
+    if subdivision != 1 or rhythm_variety != "off":
         score = apply_subdivision(
             score,
             path,
             subdivision=subdivision,
+            rhythm_variety=rhythm_variety,
+            key=key,
             ticks_per_beat=ticks_per_beat,
         )
     return score

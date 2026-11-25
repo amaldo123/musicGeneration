@@ -201,6 +201,8 @@ def handle_generate(args: argparse.Namespace) -> None:
         score,
         plan_result.path,
         subdivision=getattr(args, "subdivision", 1),
+        rhythm_variety=getattr(args, "rhythm_variety", "off"),
+        key=next_key,
     )
     structural_stats = _build_structural_diagnostics(
         plan_result.path,
@@ -219,6 +221,8 @@ def handle_generate(args: argparse.Namespace) -> None:
     }
     if getattr(args, "subdivision", 1) != 1:
         config_dump["subdivision"] = args.subdivision
+    if getattr(args, "rhythm_variety", "off") != "off":
+        config_dump["rhythm_variety"] = args.rhythm_variety
     manifest = RunManifest(
         seed=args.seed,
         config_dump=_json_ready(config_dump),
@@ -467,6 +471,12 @@ def main() -> None:
         choices=[1, 2, 4],
         default=1,
         help="Sub-beat grid division: 1 (default, beat-level), 2 (8ths), 4 (16ths).",
+    )
+    gen_parser.add_argument(
+        "--rhythm-variety",
+        choices=["off", "low", "high"],
+        default="off",
+        help="Rhythm pattern variety across beats: off (default), low, high.",
     )
     gen_parser.add_argument("--drum-density", type=float, default=0.75)
     gen_parser.add_argument("--bass-density", type=float, default=0.60)

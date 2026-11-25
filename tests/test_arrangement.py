@@ -3,7 +3,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from aimusic.arrangement import apply_arrangement, get_subbeat_slots
+from aimusic.arrangement import (
+    RHYTHM_PATTERNS,
+    apply_arrangement,
+    get_subbeat_slots,
+    pick_rhythm_pattern,
+)
 from aimusic.core.config import DecodeConfig, EDOConfig, MicrotonalRendering, StyleConfig
 from aimusic.core.core_types import BeatState
 from aimusic.core.rng import RNGKey
@@ -158,6 +163,116 @@ class TestArrangementTask1(unittest.TestCase):
             }
             self.assertEqual(base_pitches, sub2_pitches)
             self.assertEqual(base_pitches, sub4_pitches)
+
+
+class TestArrangementTask2(unittest.TestCase):
+    def test_rhythm_pattern_library_structure(self) -> None:
+        """Verify rhythm pattern library contents and pattern picking."""
+        for sub in (1, 2, 4):
+            self.assertIn(sub, RHYTHM_PATTERNS)
+            for variety in ("off", "low", "high"):
+                self.assertIn(variety, RHYTHM_PATTERNS[sub])
+                for pat in RHYTHM_PATTERNS[sub][variety]:
+                    self.assertEqual(len(pat), sub)
+                    self.assertTrue(all(v in (0, 1) for v in pat))
+
+        # Variety "off" returns uniform pattern
+        self.assertEqual(pick_rhythm_pattern(4, variety="off"), [1, 1, 1, 1])
+        self.assertEqual(pick_rhythm_pattern(2, variety="off"), [1, 1])
+
+        # Pick with seeded RNG
+        key = RNGKey(seed=123)
+        pat = pick_rhythm_pattern(4, variety="high", key=key, beat_index=0)
+        self.assertEqual(len(pat), 4)
+
+        with self.assertRaises(ValueError):
+            pick_rhythm_pattern(4, variety="invalid")
+
+    def test_rhythm_variety_off_matches_old_output_byte_identical(self) -> None:
+        """With --rhythm-variety off and --subdivision 1, output is byte-identical."""
+        seed = 42
+        run_config = MethodARunConfig(
+            total_beats=4,
+            seed=seed,
+            style_config=StyleConfig(
+                allowed_meters=("4/4",),
+                groove_families=("straight",),
+            ),
+        )
+        plan_result, next_key = run_method_a(run_config, key=RNGKey(seed=seed))
+        old_score, _ = decode_path_to_score(
+            plan_result.path,
+            decode_config=DecodeConfig(),
+            vocabularies=plan_result.vocabularies,
+            edo=12,
+            key=next_key,
+        )
+
+        new_score = apply_arrangement(
+            old_score,
+            plan_result.path,
+            subdivision=1,
+            rhythm_variety="off",
+            key=next_key,
+        )
+        self.assertEqual(old_score.to_dict(), new_score.to_dict())
+
+    def test_different_seeds_differ_in_rhythm_keep_same_harmony(self) -> None:
+        """Two runs with different seeds differ in rhythm but keep the same harmony."""
+        seed = 42
+        run_config = MethodARunConfig(
+            total_beats=8,
+            seed=seed,
+            style_config=StyleConfig(
+                allowed_meters=("4/4",),
+                groove_families=("straight",),
+            ),
+        )
+        plan_result, next_key = run_method_a(run_config, key=RNGKey(seed=seed))
+        base_score, _ = decode_path_to_score(
+            plan_result.path,
+            decode_config=DecodeConfig(),
+            vocabularies=plan_result.vocabularies,
+            edo=12,
+            key=next_key,
+        )
+
+        key1 = RNGKey(seed=101)
+        key2 = RNGKey(seed=999)
+
+        score1 = apply_arrangement(
+            base_score,
+            plan_result.path,
+            subdivision=4,
+            rhythm_variety="high",
+            key=key1,
+        )
+        score2 = apply_arrangement(
+            base_score,
+            plan_result.path,
+            subdivision=4,
+            rhythm_variety="high",
+            key=key2,
+        )
+
+        # 1. Rhythms differ (different onset distributions / timings)
+        onsets1 = tuple(ev.ton for ev in score1.note_events)
+        onsets2 = tuple(ev.ton for ev in score2.note_events)
+        self.assertNotEqual(onsets1, onsets2)
+
+        # 2. Harmonies are identical (same pitch classes and pitches per beat from the node)
+        for b_idx in range(8):
+            pitches1 = {
+                (ev.track, ev.h)
+                for ev in score1.note_events
+                if ev.ton // 480 == b_idx
+            }
+            pitches2 = {
+                (ev.track, ev.h)
+                for ev in score2.note_events
+                if ev.ton // 480 == b_idx
+            }
+            self.assertEqual(pitches1, pitches2)
 
 
 if __name__ == "__main__":
