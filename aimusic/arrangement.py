@@ -9,7 +9,20 @@ from typing import Optional, Sequence
 
 from aimusic.core.core_types import BeatState, NoteEvent, Score
 from aimusic.core.rng import RNGKey, choice
-from aimusic.decode import DEFAULT_TICKS_PER_BEAT, _cleanup_events
+from aimusic.core.vocab import Vocabularies
+from aimusic.decode import (
+    DEFAULT_TICKS_PER_BEAT,
+    DRUM_PITCHES,
+    _cleanup_events,
+    _fit_pitch_to_register,
+    _head_pitch_class,
+)
+from aimusic.theory.tonal import chord_pitch_classes
+
+PERCUSSION_TABLE: dict[bool, tuple[int, ...]] = {
+    True: (DRUM_PITCHES["kick"], DRUM_PITCHES["hat_closed"]),
+    False: (DRUM_PITCHES["snare"], DRUM_PITCHES["hat_closed"]),
+}
 
 # Small table of rhythm patterns per subdivision: [1, 0, ...] on/off values.
 RHYTHM_PATTERNS: dict[int, dict[str, list[list[int]]]] = {
@@ -177,12 +190,144 @@ def apply_subdivision(
     )
 
 
+def split_node_into_roles(
+    node: BeatState,
+    vocabularies: Vocabularies,
+    edo: int = 12,
+    *,
+    beat_index: int = 0,
+    ticks_per_beat: int = DEFAULT_TICKS_PER_BEAT,
+) -> dict[str, list[NoteEvent]]:
+    """Turn each node into per-role note lists: bass, harmony, melody, perc.
+
+    - bass: plays the chord root on strong beats.
+    - harmony: plays the chord tones as sustained notes.
+    - melody: plays the existing line (melodic head).
+    - perc: plays a fixed pattern from a small table.
+    All roles read the same beat index, sharing the exact same clock.
+    """
+    roles_notes: dict[str, list[NoteEvent]] = {
+        "bass": [],
+        "harmony": [],
+        "melody": [],
+        "perc": [],
+    }
+
+    ton = beat_index * ticks_per_beat
+    toff = ton + ticks_per_beat
+
+    meter = vocabularies.meters.token_for_id(node.meter_id)
+    is_strong = node.beat_in_bar in meter.strong_beats
+    chord = vocabularies.chords.token_for_id(node.chord_id)
+
+    # 1. Bass: plays chord root on strong beats
+    if is_strong:
+        bass_pitch = _fit_pitch_to_register(chord.root_pc, (28, 52), edo)
+        roles_notes["bass"].append(
+            NoteEvent(
+                ton=ton,
+                toff=toff,
+                h=bass_pitch,
+                v=0.7,
+                e=(0.5,),
+                track="bass",
+            )
+        )
+
+    # 2. Harmony: plays chord tones as sustained notes
+    chord_pcs = sorted(chord_pitch_classes(chord.root_pc, chord.quality, edo))
+    for pc in chord_pcs:
+        h_pitch = _fit_pitch_to_register(pc, (48, 72), edo)
+        roles_notes["harmony"].append(
+            NoteEvent(
+                ton=ton,
+                toff=toff,
+                h=h_pitch,
+                v=0.55,
+                e=(0.5,),
+                track="harmony",
+            )
+        )
+
+    # 3. Melody: plays existing line (melodic head)
+    head_pc = _head_pitch_class(node, vocabularies, edo)
+    melody_pitch = _fit_pitch_to_register(head_pc, (60, 88), edo)
+    roles_notes["melody"].append(
+        NoteEvent(
+            ton=ton,
+            toff=toff,
+            h=melody_pitch,
+            v=0.75,
+            e=(0.5,),
+            track="melody",
+        )
+    )
+
+    # 4. Percussion: fixed pattern from small table
+    drum_pitches = PERCUSSION_TABLE[is_strong]
+    dur = max(ticks_per_beat // 2, 1)
+    for d_pitch in drum_pitches:
+        roles_notes["perc"].append(
+            NoteEvent(
+                ton=ton,
+                toff=ton + dur,
+                h=d_pitch,
+                v=0.8,
+                e=(0.5,),
+                track="perc",
+            )
+        )
+
+    roles_notes["percussion"] = roles_notes["perc"]
+    return roles_notes
+
+
+def build_role_split_score(
+    path: Sequence[BeatState],
+    vocabularies: Vocabularies,
+    edo: int = 12,
+    *,
+    roles: Sequence[str] = ("bass", "harmony", "melody", "perc"),
+    ticks_per_beat: int = DEFAULT_TICKS_PER_BEAT,
+    tempo_bpm: float = 120.0,
+) -> Score:
+    """Build a score by turning each node in path into the requested per-role note lists."""
+    normalized_roles = []
+    for r in roles:
+        r_clean = r.strip().lower()
+        if r_clean == "percussion":
+            r_clean = "perc"
+        normalized_roles.append(r_clean)
+
+    events: list[NoteEvent] = []
+    for b_idx, node in enumerate(path):
+        role_dict = split_node_into_roles(
+            node,
+            vocabularies,
+            edo,
+            beat_index=b_idx,
+            ticks_per_beat=ticks_per_beat,
+        )
+        for role_name in normalized_roles:
+            if role_name in role_dict:
+                events.extend(role_dict[role_name])
+
+    return Score(
+        note_events=_cleanup_events(events),
+        ticks_per_beat=ticks_per_beat,
+        tempo_bpm=tempo_bpm,
+    )
+
+
 def apply_arrangement(
     score: Score,
     path: Sequence[BeatState],
     *,
+    vocabularies: Optional[Vocabularies] = None,
+    edo: int = 12,
     subdivision: int = 1,
     rhythm_variety: str = "off",
+    roles: Optional[str | Sequence[str]] = None,
     key: Optional[RNGKey] = None,
     ticks_per_beat: int = DEFAULT_TICKS_PER_BEAT,
 ) -> Score:
@@ -190,6 +335,20 @@ def apply_arrangement(
 
     When all flags are off / default, returns score unchanged.
     """
+    if roles is not None and vocabularies is not None:
+        if isinstance(roles, str):
+            roles_list = [r.strip() for r in roles.split(",") if r.strip()]
+        else:
+            roles_list = list(roles)
+        score = build_role_split_score(
+            path,
+            vocabularies=vocabularies,
+            edo=edo,
+            roles=roles_list,
+            ticks_per_beat=ticks_per_beat,
+            tempo_bpm=score.tempo_bpm,
+        )
+
     if subdivision != 1 or rhythm_variety != "off":
         score = apply_subdivision(
             score,

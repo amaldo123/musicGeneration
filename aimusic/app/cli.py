@@ -200,8 +200,11 @@ def handle_generate(args: argparse.Namespace) -> None:
     score = apply_arrangement(
         score,
         plan_result.path,
+        vocabularies=plan_result.vocabularies,
+        edo=args.edo,
         subdivision=getattr(args, "subdivision", 1),
         rhythm_variety=getattr(args, "rhythm_variety", "off"),
+        roles=getattr(args, "roles", None),
         key=next_key,
     )
     structural_stats = _build_structural_diagnostics(
@@ -223,6 +226,8 @@ def handle_generate(args: argparse.Namespace) -> None:
         config_dump["subdivision"] = args.subdivision
     if getattr(args, "rhythm_variety", "off") != "off":
         config_dump["rhythm_variety"] = args.rhythm_variety
+    if getattr(args, "roles", None) is not None:
+        config_dump["roles"] = args.roles
     manifest = RunManifest(
         seed=args.seed,
         config_dump=_json_ready(config_dump),
@@ -236,6 +241,10 @@ def handle_generate(args: argparse.Namespace) -> None:
     midi_path = out_dir / f"{manifest.run_id}.mid"
     manifest_path = out_dir / f"{manifest.run_id}_manifest.json"
     track_instruments = _build_track_instruments(args)
+    if getattr(args, "roles", None) is not None:
+        track_instruments.setdefault("perc", TrackInstrumentConfig(is_drum=True))
+        track_instruments.setdefault("harmony", TrackInstrumentConfig(program=4))
+        track_instruments.setdefault("melody", TrackInstrumentConfig(program=81))
 
     with score_path.open("w", encoding="utf-8") as f:
         json.dump(score.to_dict(), f, indent=2)
@@ -477,6 +486,12 @@ def main() -> None:
         choices=["off", "low", "high"],
         default="off",
         help="Rhythm pattern variety across beats: off (default), low, high.",
+    )
+    gen_parser.add_argument(
+        "--roles",
+        type=str,
+        default=None,
+        help="Comma-separated roles to render: bass,harmony,melody,perc (default: off).",
     )
     gen_parser.add_argument("--drum-density", type=float, default=0.75)
     gen_parser.add_argument("--bass-density", type=float, default=0.60)
