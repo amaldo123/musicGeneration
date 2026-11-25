@@ -17,6 +17,7 @@ from aimusic.decode import (
     _fit_pitch_to_register,
     _head_pitch_class,
 )
+from aimusic.scoring.tension import beat_tension
 from aimusic.theory.tonal import chord_pitch_classes
 
 PERCUSSION_TABLE: dict[bool, tuple[int, ...]] = {
@@ -161,21 +162,49 @@ RHYTHM_PATTERNS: dict[int, dict[str, list[list[int]]]] = {
 }
 
 
+def get_node_tension(
+    node: BeatState,
+    vocabularies: Optional[Vocabularies] = None,
+    edo: int = 12,
+    prev_node: Optional[BeatState] = None,
+) -> float:
+    """Compute tension value in [0, 1] for a node."""
+    if vocabularies is None:
+        base = 0.2 + (0.18 * node.boundary_lvl)
+        return min(1.0, base)
+    return beat_tension(prev_node, node, vocabularies, edo)
+
+
 def pick_rhythm_pattern(
     subdivision: int,
     variety: str = "off",
     *,
+    tension: Optional[float] = None,
     key: Optional[RNGKey] = None,
     beat_index: int = 0,
 ) -> list[int]:
-    """Pick a rhythm pattern for a beat from the pattern library."""
+    """Pick a rhythm pattern from the library, optionally scaled by tension."""
     if variety not in ("off", "low", "high"):
         raise ValueError(f"rhythm_variety must be 'off', 'low', or 'high'; got {variety}")
     if subdivision not in (1, 2, 4):
         raise ValueError(f"subdivision must be 1, 2, or 4; got {subdivision}")
 
     patterns = RHYTHM_PATTERNS[subdivision].get(variety, [[1] * subdivision])
-    if variety == "off" or key is None or len(patterns) == 1:
+    if variety == "off" and tension is None:
+        return patterns[0]
+
+    # If tension is specified, scale density with tension:
+    # Low tension uses sparse patterns; high tension uses dense patterns
+    if tension is not None:
+        sorted_patterns = sorted(
+            RHYTHM_PATTERNS[subdivision]["high"],
+            key=lambda p: (sum(p), p),
+        )
+        t_clamped = max(0.0, min(1.0, float(tension)))
+        idx = min(int(t_clamped * len(sorted_patterns)), len(sorted_patterns) - 1)
+        return sorted_patterns[idx]
+
+    if key is None or len(patterns) == 1:
         return patterns[0]
 
     beat_key = key.derive(f"rhythm.beat_{beat_index}")
@@ -209,17 +238,18 @@ def apply_subdivision(
     *,
     subdivision: int = 1,
     rhythm_variety: str = "off",
+    density_by_tension: bool = False,
+    vocabularies: Optional[Vocabularies] = None,
+    edo: int = 12,
     key: Optional[RNGKey] = None,
     ticks_per_beat: int = DEFAULT_TICKS_PER_BEAT,
 ) -> Score:
     """Apply sub-beat grid subdivision and rhythm patterns inside each beat.
 
-    When subdivision == 1 and rhythm_variety == "off" (today's behavior),
+    When subdivision == 1 and rhythm_variety == "off" and not density_by_tension,
     returns the score unchanged.
-    When subdivision in (2, 4) or rhythm_variety in ("low", "high"), places notes
-    at the sub-slots chosen by the rhythm pattern library.
     """
-    if subdivision == 1 and rhythm_variety == "off":
+    if subdivision == 1 and rhythm_variety == "off" and not density_by_tension:
         return score
 
     if subdivision not in (1, 2, 4):
@@ -247,9 +277,20 @@ def apply_subdivision(
         if not orig_events:
             continue
 
+        beat_tension_val = None
+        if density_by_tension:
+            prev_node = path[b_idx - 1] if b_idx > 0 else None
+            beat_tension_val = get_node_tension(
+                node,
+                vocabularies=vocabularies,
+                edo=edo,
+                prev_node=prev_node,
+            )
+
         pattern = pick_rhythm_pattern(
             subdivision,
             variety=rhythm_variety,
+            tension=beat_tension_val,
             key=key,
             beat_index=b_idx,
         )
@@ -433,6 +474,7 @@ def apply_arrangement(
     rhythm_variety: str = "off",
     roles: Optional[str | Sequence[str]] = None,
     layering: str = "off",
+    density_by_tension: bool = False,
     sections: Optional[Sequence[object]] = None,
     key: Optional[RNGKey] = None,
     ticks_per_beat: int = DEFAULT_TICKS_PER_BEAT,
@@ -466,12 +508,15 @@ def apply_arrangement(
             ticks_per_beat=ticks_per_beat,
         )
 
-    if subdivision != 1 or rhythm_variety != "off":
+    if subdivision != 1 or rhythm_variety != "off" or density_by_tension:
         score = apply_subdivision(
             score,
             path,
             subdivision=subdivision,
             rhythm_variety=rhythm_variety,
+            density_by_tension=density_by_tension,
+            vocabularies=vocabularies,
+            edo=edo,
             key=key,
             ticks_per_beat=ticks_per_beat,
         )

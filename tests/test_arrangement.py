@@ -7,6 +7,7 @@ from aimusic.arrangement import (
     RHYTHM_PATTERNS,
     apply_arrangement,
     get_active_roles,
+    get_node_tension,
     get_section_for_beat,
     get_subbeat_slots,
     pick_rhythm_pattern,
@@ -555,6 +556,104 @@ class TestArrangementTask4(unittest.TestCase):
             subdivision=1,
             rhythm_variety="off",
             layering="off",  # flag off
+        )
+        self.assertEqual(old_score.to_dict(), new_score.to_dict())
+
+
+class TestArrangementTask5(unittest.TestCase):
+    def test_pick_rhythm_pattern_scales_density_with_tension(self) -> None:
+        """Low tension uses sparse pattern, high tension uses dense pattern."""
+        sparse_pattern = pick_rhythm_pattern(4, tension=0.1)
+        dense_pattern = pick_rhythm_pattern(4, tension=0.99)
+
+        self.assertLess(sum(sparse_pattern), sum(dense_pattern))
+        self.assertLessEqual(sum(sparse_pattern), 2)
+        self.assertEqual(sum(dense_pattern), 4)
+
+    def test_dense_patterns_cluster_around_high_tension_nodes(self) -> None:
+        """Dense patterns cluster around high-tension nodes."""
+        # Low tension node: role hold, boundary none, Cmaj
+        low_node = BeatState(
+            meter_id=0,
+            beat_in_bar=0,
+            boundary_lvl=0,
+            key_id=0,
+            chord_id=VOCABS.chords.token_for_label("Cmaj").id,
+            role_id=VOCABS.roles.token_for_label("hold").id,
+            head_id=VOCABS.heads.token_for_label("root").id,
+            groove_id=0,
+        )
+        # High tension node: role cad, boundary section, distant chord
+        high_node = BeatState(
+            meter_id=0,
+            beat_in_bar=1,
+            boundary_lvl=VOCABS.boundaries.token_for_label("section").id,
+            key_id=6,
+            chord_id=VOCABS.chords.token_for_label("F#maj").id,
+            role_id=VOCABS.roles.token_for_label("cad").id,
+            head_id=VOCABS.heads.token_for_label("root").id,
+            groove_id=0,
+        )
+        path = (low_node, low_node, high_node, high_node)
+
+        t_low = get_node_tension(low_node, VOCABS, 12, prev_node=low_node)
+        t_high = get_node_tension(high_node, VOCABS, 12, prev_node=low_node)
+        self.assertLess(t_low, t_high)
+
+        # Baseline score with 1 note per beat
+        base_score, _ = decode_path_to_score(
+            path,
+            decode_config=DecodeConfig(),
+            vocabularies=VOCABS,
+            edo=12,
+            key=RNGKey(seed=42),
+            include_terminal_state=True,
+        )
+
+        # Apply subdivision=4 with density_by_tension=True
+        score = apply_arrangement(
+            base_score,
+            path,
+            vocabularies=VOCABS,
+            subdivision=4,
+            density_by_tension=True,
+        )
+
+        # Count events in low-tension beats (0, 1) vs high-tension beats (2, 3)
+        low_onsets = [ev for ev in score.note_events if ev.ton // 480 in (0, 1)]
+        high_onsets = [ev for ev in score.note_events if ev.ton // 480 in (2, 3)]
+
+        self.assertLess(len(low_onsets), len(high_onsets))
+
+    def test_density_by_tension_flag_off_matches_old_output_byte_identical(self) -> None:
+        """With density_by_tension=False and flags off, output is byte-identical."""
+        seed = 42
+        run_config = MethodARunConfig(
+            total_beats=4,
+            seed=seed,
+            style_config=StyleConfig(
+                allowed_meters=("4/4",),
+                groove_families=("straight",),
+            ),
+        )
+        plan_result, next_key = run_method_a(run_config, key=RNGKey(seed=seed))
+        old_score, _ = decode_path_to_score(
+            plan_result.path,
+            decode_config=DecodeConfig(),
+            vocabularies=plan_result.vocabularies,
+            edo=12,
+            key=next_key,
+        )
+
+        new_score = apply_arrangement(
+            old_score,
+            plan_result.path,
+            vocabularies=plan_result.vocabularies,
+            roles=None,
+            subdivision=1,
+            rhythm_variety="off",
+            layering="off",
+            density_by_tension=False,  # flag off
         )
         self.assertEqual(old_score.to_dict(), new_score.to_dict())
 

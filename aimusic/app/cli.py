@@ -206,6 +206,7 @@ def handle_generate(args: argparse.Namespace) -> None:
         rhythm_variety=getattr(args, "rhythm_variety", "off"),
         roles=getattr(args, "roles", None),
         layering=getattr(args, "layering", "off"),
+        density_by_tension=getattr(args, "density_by_tension", False),
         sections=plan_result.endpoints.sections,
         key=next_key,
     )
@@ -232,6 +233,8 @@ def handle_generate(args: argparse.Namespace) -> None:
         config_dump["roles"] = args.roles
     if getattr(args, "layering", "off") != "off":
         config_dump["layering"] = args.layering
+    if getattr(args, "density_by_tension", False):
+        config_dump["density_by_tension"] = True
     manifest = RunManifest(
         seed=args.seed,
         config_dump=_json_ready(config_dump),
@@ -502,6 +505,12 @@ def main() -> None:
         choices=["off", "auto"],
         default="off",
         help="Active-instrument plan per section: off (default), auto.",
+    )
+    gen_parser.add_argument(
+        "--density-by-tension",
+        action="store_true",
+        default=False,
+        help="Scale rhythm pattern density with node tension: sparse for low, dense for high.",
     )
     gen_parser.add_argument("--drum-density", type=float, default=0.75)
     gen_parser.add_argument("--bass-density", type=float, default=0.60)
