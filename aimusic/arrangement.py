@@ -24,6 +24,102 @@ PERCUSSION_TABLE: dict[bool, tuple[int, ...]] = {
     False: (DRUM_PITCHES["snare"], DRUM_PITCHES["hat_closed"]),
 }
 
+# Mapping of section label to the set of active roles.
+DEFAULT_SECTION_LAYERING: dict[str, set[str]] = {
+    # 3 equal parts (start, middle, end)
+    "start": {"harmony"},
+    "middle": {"harmony", "bass"},
+    "end": {"bass", "harmony", "melody", "perc"},
+    # Common formal sections
+    "intro": {"harmony"},
+    "verse": {"harmony", "bass"},
+    "theme": {"harmony", "bass"},
+    "bridge": {"melody", "harmony"},
+    "climax": {"bass", "harmony", "melody", "perc"},
+    "return": {"bass", "harmony", "melody", "perc"},
+    "outro": {"harmony", "bass"},
+}
+
+
+def get_section_for_beat(
+    beat_index: int,
+    total_beats: int,
+    sections: Optional[Sequence[object]] = None,
+) -> str:
+    """Determine the section label for a given beat index."""
+    if sections:
+        named_sections = [
+            s
+            for s in sections
+            if getattr(s, "name", "") not in ("", "method_a_single_pass")
+        ]
+        if named_sections:
+            for s in named_sections:
+                start = getattr(s, "start_time", 0)
+                end = getattr(s, "end_time", total_beats)
+                if start <= beat_index < end:
+                    return str(getattr(s, "name", "")).lower()
+            last_name = getattr(named_sections[-1], "name", "end")
+            return str(last_name).lower()
+
+    # Fallback: split piece into 3 equal parts (start, middle, end)
+    p1 = total_beats // 3
+    p2 = 2 * total_beats // 3
+    if beat_index < p1:
+        return "start"
+    elif beat_index < p2:
+        return "middle"
+    else:
+        return "end"
+
+
+def get_active_roles(
+    section_label: str,
+    layering_table: Optional[dict[str, set[str]]] = None,
+) -> set[str]:
+    """Return the set of active roles for a given section label."""
+    table = DEFAULT_SECTION_LAYERING if layering_table is None else layering_table
+    return table.get(section_label.lower(), {"bass", "harmony", "melody", "perc"})
+
+
+def apply_layering_to_score(
+    score: Score,
+    total_beats: int,
+    *,
+    layering: str = "off",
+    sections: Optional[Sequence[object]] = None,
+    ticks_per_beat: int = DEFAULT_TICKS_PER_BEAT,
+) -> Score:
+    """Filter score note events by active roles per section when layering == 'auto'."""
+    if layering != "auto":
+        return score
+
+    track_to_role = {
+        "bass": "bass",
+        "comping": "harmony",
+        "harmony": "harmony",
+        "lead": "melody",
+        "melody": "melody",
+        "drums": "perc",
+        "perc": "perc",
+        "percussion": "perc",
+    }
+
+    filtered_events: list[NoteEvent] = []
+    for ev in score.note_events:
+        b_idx = ev.ton // ticks_per_beat
+        sec_label = get_section_for_beat(b_idx, total_beats, sections=sections)
+        active_roles = get_active_roles(sec_label)
+        role = track_to_role.get(ev.track.lower(), ev.track.lower())
+        if role in active_roles:
+            filtered_events.append(ev)
+
+    return Score(
+        note_events=tuple(filtered_events),
+        ticks_per_beat=score.ticks_per_beat,
+        tempo_bpm=score.tempo_bpm,
+    )
+
 # Small table of rhythm patterns per subdivision: [1, 0, ...] on/off values.
 RHYTHM_PATTERNS: dict[int, dict[str, list[list[int]]]] = {
     1: {
@@ -288,6 +384,8 @@ def build_role_split_score(
     edo: int = 12,
     *,
     roles: Sequence[str] = ("bass", "harmony", "melody", "perc"),
+    layering: str = "off",
+    sections: Optional[Sequence[object]] = None,
     ticks_per_beat: int = DEFAULT_TICKS_PER_BEAT,
     tempo_bpm: float = 120.0,
 ) -> Score:
@@ -300,7 +398,13 @@ def build_role_split_score(
         normalized_roles.append(r_clean)
 
     events: list[NoteEvent] = []
+    total_beats = len(path)
     for b_idx, node in enumerate(path):
+        active_roles = set(normalized_roles)
+        if layering == "auto":
+            sec_label = get_section_for_beat(b_idx, total_beats, sections=sections)
+            active_roles = active_roles.intersection(get_active_roles(sec_label))
+
         role_dict = split_node_into_roles(
             node,
             vocabularies,
@@ -309,7 +413,7 @@ def build_role_split_score(
             ticks_per_beat=ticks_per_beat,
         )
         for role_name in normalized_roles:
-            if role_name in role_dict:
+            if role_name in active_roles and role_name in role_dict:
                 events.extend(role_dict[role_name])
 
     return Score(
@@ -328,6 +432,8 @@ def apply_arrangement(
     subdivision: int = 1,
     rhythm_variety: str = "off",
     roles: Optional[str | Sequence[str]] = None,
+    layering: str = "off",
+    sections: Optional[Sequence[object]] = None,
     key: Optional[RNGKey] = None,
     ticks_per_beat: int = DEFAULT_TICKS_PER_BEAT,
 ) -> Score:
@@ -335,6 +441,7 @@ def apply_arrangement(
 
     When all flags are off / default, returns score unchanged.
     """
+    total_beats = len(path)
     if roles is not None and vocabularies is not None:
         if isinstance(roles, str):
             roles_list = [r.strip() for r in roles.split(",") if r.strip()]
@@ -345,8 +452,18 @@ def apply_arrangement(
             vocabularies=vocabularies,
             edo=edo,
             roles=roles_list,
+            layering=layering,
+            sections=sections,
             ticks_per_beat=ticks_per_beat,
             tempo_bpm=score.tempo_bpm,
+        )
+    elif layering == "auto":
+        score = apply_layering_to_score(
+            score,
+            total_beats,
+            layering=layering,
+            sections=sections,
+            ticks_per_beat=ticks_per_beat,
         )
 
     if subdivision != 1 or rhythm_variety != "off":

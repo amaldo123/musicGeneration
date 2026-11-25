@@ -6,6 +6,8 @@ from pathlib import Path
 from aimusic.arrangement import (
     RHYTHM_PATTERNS,
     apply_arrangement,
+    get_active_roles,
+    get_section_for_beat,
     get_subbeat_slots,
     pick_rhythm_pattern,
     split_node_into_roles,
@@ -425,6 +427,134 @@ class TestArrangementTask3(unittest.TestCase):
             plan_result.path,
             vocabularies=plan_result.vocabularies,
             roles=None,  # flag off
+        )
+        self.assertEqual(old_score.to_dict(), new_score.to_dict())
+
+
+class TestArrangementTask4(unittest.TestCase):
+    def test_section_layering_table_and_resolution(self) -> None:
+        """Verify section layering table and 3-part fallback."""
+        self.assertEqual(get_active_roles("intro"), {"harmony"})
+        self.assertEqual(get_active_roles("verse"), {"harmony", "bass"})
+        self.assertEqual(get_active_roles("climax"), {"bass", "harmony", "melody", "perc"})
+        self.assertEqual(get_active_roles("start"), {"harmony"})
+        self.assertEqual(get_active_roles("middle"), {"harmony", "bass"})
+        self.assertEqual(get_active_roles("end"), {"bass", "harmony", "melody", "perc"})
+
+        # 6 beats split into 3 equal parts (0, 1 -> start; 2, 3 -> middle; 4, 5 -> end)
+        self.assertEqual(get_section_for_beat(0, 6), "start")
+        self.assertEqual(get_section_for_beat(1, 6), "start")
+        self.assertEqual(get_section_for_beat(2, 6), "middle")
+        self.assertEqual(get_section_for_beat(3, 6), "middle")
+        self.assertEqual(get_section_for_beat(4, 6), "end")
+        self.assertEqual(get_section_for_beat(5, 6), "end")
+
+    def test_layering_auto_silences_roles_and_off_plays_throughout(self) -> None:
+        """A role is silent in sections where table says off; with off all enabled play throughout."""
+        seed = 42
+        run_config = MethodARunConfig(
+            total_beats=6,
+            seed=seed,
+            style_config=StyleConfig(
+                allowed_meters=("4/4",),
+                groove_families=("straight",),
+            ),
+        )
+        plan_result, next_key = run_method_a(run_config, key=RNGKey(seed=seed))
+        base_score, _ = decode_path_to_score(
+            plan_result.path,
+            decode_config=DecodeConfig(),
+            vocabularies=plan_result.vocabularies,
+            edo=12,
+            key=next_key,
+        )
+
+        # 1. With --layering off: all 4 enabled roles play throughout
+        score_off = apply_arrangement(
+            base_score,
+            plan_result.path,
+            vocabularies=plan_result.vocabularies,
+            roles="bass,harmony,melody,perc",
+            layering="off",
+        )
+        for b_idx in range(6):
+            b_tracks = {
+                ev.track
+                for ev in score_off.note_events
+                if ev.ton // 480 == b_idx
+            }
+            # Harmony, melody, perc always sound every beat; bass sounds on strong beats
+            self.assertIn("harmony", b_tracks)
+            self.assertIn("melody", b_tracks)
+            self.assertIn("perc", b_tracks)
+
+        # 2. With --layering auto:
+        # Part 1 (beats 0, 1 = 'start'): only harmony active
+        # Part 2 (beats 2, 3 = 'middle'): harmony + bass active
+        # Part 3 (beats 4, 5 = 'end'): all four active
+        score_auto = apply_arrangement(
+            base_score,
+            plan_result.path,
+            vocabularies=plan_result.vocabularies,
+            roles="bass,harmony,melody,perc",
+            layering="auto",
+        )
+
+        for b_idx in (0, 1):  # start: harmony only
+            b_tracks = {
+                ev.track
+                for ev in score_auto.note_events
+                if ev.ton // 480 == b_idx
+            }
+            self.assertEqual(b_tracks, {"harmony"})
+
+        for b_idx in (2, 3):  # middle: harmony + bass (melody, perc silent)
+            b_tracks = {
+                ev.track
+                for ev in score_auto.note_events
+                if ev.ton // 480 == b_idx
+            }
+            self.assertTrue(b_tracks.issubset({"harmony", "bass"}))
+            self.assertNotIn("melody", b_tracks)
+            self.assertNotIn("perc", b_tracks)
+
+        for b_idx in (4, 5):  # end: all active
+            b_tracks = {
+                ev.track
+                for ev in score_auto.note_events
+                if ev.ton // 480 == b_idx
+            }
+            self.assertIn("melody", b_tracks)
+            self.assertIn("perc", b_tracks)
+
+    def test_layering_flag_off_matches_old_output_byte_identical(self) -> None:
+        """With layering='off' and flags off, output is byte-identical."""
+        seed = 42
+        run_config = MethodARunConfig(
+            total_beats=4,
+            seed=seed,
+            style_config=StyleConfig(
+                allowed_meters=("4/4",),
+                groove_families=("straight",),
+            ),
+        )
+        plan_result, next_key = run_method_a(run_config, key=RNGKey(seed=seed))
+        old_score, _ = decode_path_to_score(
+            plan_result.path,
+            decode_config=DecodeConfig(),
+            vocabularies=plan_result.vocabularies,
+            edo=12,
+            key=next_key,
+        )
+
+        new_score = apply_arrangement(
+            old_score,
+            plan_result.path,
+            vocabularies=plan_result.vocabularies,
+            roles=None,
+            subdivision=1,
+            rhythm_variety="off",
+            layering="off",  # flag off
         )
         self.assertEqual(old_score.to_dict(), new_score.to_dict())
 

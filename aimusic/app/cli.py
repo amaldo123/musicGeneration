@@ -205,6 +205,8 @@ def handle_generate(args: argparse.Namespace) -> None:
         subdivision=getattr(args, "subdivision", 1),
         rhythm_variety=getattr(args, "rhythm_variety", "off"),
         roles=getattr(args, "roles", None),
+        layering=getattr(args, "layering", "off"),
+        sections=plan_result.endpoints.sections,
         key=next_key,
     )
     structural_stats = _build_structural_diagnostics(
@@ -228,6 +230,8 @@ def handle_generate(args: argparse.Namespace) -> None:
         config_dump["rhythm_variety"] = args.rhythm_variety
     if getattr(args, "roles", None) is not None:
         config_dump["roles"] = args.roles
+    if getattr(args, "layering", "off") != "off":
+        config_dump["layering"] = args.layering
     manifest = RunManifest(
         seed=args.seed,
         config_dump=_json_ready(config_dump),
@@ -492,6 +496,12 @@ def main() -> None:
         type=str,
         default=None,
         help="Comma-separated roles to render: bass,harmony,melody,perc (default: off).",
+    )
+    gen_parser.add_argument(
+        "--layering",
+        choices=["off", "auto"],
+        default="off",
+        help="Active-instrument plan per section: off (default), auto.",
     )
     gen_parser.add_argument("--drum-density", type=float, default=0.75)
     gen_parser.add_argument("--bass-density", type=float, default=0.60)
