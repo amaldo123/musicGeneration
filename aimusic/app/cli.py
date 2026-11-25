@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 from typing import Any, Iterable
 
+from aimusic.arrangement import apply_arrangement
 from aimusic.core.diagnostics import (
     RunManifest,
     SBDiagnostics,
@@ -196,25 +197,31 @@ def handle_generate(args: argparse.Namespace) -> None:
         tempo_bpm=args.tempo_bpm,
         key=next_key,
     )
+    score = apply_arrangement(
+        score,
+        plan_result.path,
+        subdivision=getattr(args, "subdivision", 1),
+    )
     structural_stats = _build_structural_diagnostics(
         plan_result.path,
         plan_result.vocabularies,
         edo=args.edo,
         sections=plan_result.endpoints.sections,
     )
+    config_dump = {
+        "run_config": run_config,
+        "meter": args.meter,
+        "groove_family": args.groove_family,
+        "tempo_bpm": args.tempo_bpm,
+        "output_dir": args.out,
+        "track_instruments": _build_track_instruments(args),
+        "prior_type": "null" if isinstance(prior, NullPrior) else "configured",
+    }
+    if getattr(args, "subdivision", 1) != 1:
+        config_dump["subdivision"] = args.subdivision
     manifest = RunManifest(
         seed=args.seed,
-        config_dump=_json_ready(
-            {
-                "run_config": run_config,
-                "meter": args.meter,
-                "groove_family": args.groove_family,
-                "tempo_bpm": args.tempo_bpm,
-                "output_dir": args.out,
-                "track_instruments": _build_track_instruments(args),
-                "prior_type": "null" if isinstance(prior, NullPrior) else "configured",
-            }
-        ),
+        config_dump=_json_ready(config_dump),
         structural_stats=structural_stats,
         sb_stats=SBDiagnostics.from_plan(plan_result),
     )
@@ -454,6 +461,13 @@ def main() -> None:
     gen_parser.add_argument("--tempo-bpm", type=float, default=120.0)
     gen_parser.add_argument("--sample-path", action="store_true")
     gen_parser.add_argument("--subbeats-per-beat", type=int, default=4)
+    gen_parser.add_argument(
+        "--subdivision",
+        type=int,
+        choices=[1, 2, 4],
+        default=1,
+        help="Sub-beat grid division: 1 (default, beat-level), 2 (8ths), 4 (16ths).",
+    )
     gen_parser.add_argument("--drum-density", type=float, default=0.75)
     gen_parser.add_argument("--bass-density", type=float, default=0.60)
     gen_parser.add_argument("--comping-density", type=float, default=0.55)
