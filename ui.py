@@ -17,6 +17,7 @@ import mido
 import numpy as np
 
 from aimusic.app.cli import _build_structural_diagnostics, _json_ready
+from aimusic.arrangement import apply_arrangement
 from aimusic.core.config import (
     DecodeConfig,
     EDOConfig,
@@ -73,6 +74,11 @@ class GenerationParams:
     lead_program: int
     drum_track: list[str]
     section_wise: bool = True
+    subdivision: int = 1
+    rhythm_variety: str = "off"
+    roles: str | None = None
+    layering: str = "off"
+    density_by_tension: bool = False
 
 
 @dataclass(frozen=True)
@@ -164,6 +170,11 @@ def _normalize_inputs(
     lead_program: Any,
     drum_track: list[str],
     section_wise: bool = True,
+    subdivision: Any = 1,
+    rhythm_variety: str = "off",
+    roles: str | None = None,
+    layering: str = "off",
+    density_by_tension: bool = False,
 ) -> GenerationParams:
     meter = str(meter).strip()
     groove_family = str(groove_family).strip()
@@ -181,6 +192,17 @@ def _normalize_inputs(
             "rendering method must be one of "
             f"{', '.join(supported_rendering_names)}."
         )
+
+    subdivision_val = _as_int("subdivision", subdivision)
+    if subdivision_val not in (1, 2, 4):
+        raise ValueError("subdivision must be 1, 2, or 4.")
+    rhythm_variety_val = str(rhythm_variety).strip()
+    if rhythm_variety_val not in ("off", "low", "high"):
+        raise ValueError("rhythm-variety must be 'off', 'low', or 'high'.")
+    roles_val = str(roles).strip() if roles is not None and str(roles).strip() else None
+    layering_val = str(layering).strip()
+    if layering_val not in ("off", "auto"):
+        raise ValueError("layering must be 'off' or 'auto'.")
 
     return GenerationParams(
         seed=_as_int("seed", seed),
@@ -201,6 +223,11 @@ def _normalize_inputs(
         lead_program=_as_int("lead program", lead_program, minimum=0, maximum=127),
         drum_track=drum_track,
         section_wise=bool(section_wise),
+        subdivision=subdivision_val,
+        rhythm_variety=rhythm_variety_val,
+        roles=roles_val,
+        layering=layering_val,
+        density_by_tension=bool(density_by_tension),
     )
 
 
@@ -262,6 +289,19 @@ def _generate_artifacts(params: GenerationParams) -> GeneratedArtifacts:
         tempo_bpm=params.tempo_bpm,
         key=next_key,
     )
+    score = apply_arrangement(
+        score,
+        plan_result.path,
+        vocabularies=plan_result.vocabularies,
+        edo=params.edo,
+        subdivision=params.subdivision,
+        rhythm_variety=params.rhythm_variety,
+        roles=params.roles,
+        layering=params.layering,
+        density_by_tension=params.density_by_tension,
+        sections=plan_result.endpoints.sections,
+        key=next_key,
+    )
     structural_stats = _build_structural_diagnostics(
         plan_result.path,
         plan_result.vocabularies,
@@ -269,20 +309,30 @@ def _generate_artifacts(params: GenerationParams) -> GeneratedArtifacts:
         sections=plan_result.endpoints.sections,
     )
     track_instruments = _build_track_instruments(params)
+    config_dict: dict[str, Any] = {
+        "run_config": run_config,
+        "meter": params.meter,
+        "groove_family": params.groove_family,
+        "tempo_bpm": params.tempo_bpm,
+        "output_dir": str(OUTPUT_DIR),
+        "pitch_bend_range": params.pitch_bend_range,
+        "rendering_method": params.rendering_method,
+        "track_instruments": track_instruments,
+    }
+    if params.subdivision != 1:
+        config_dict["subdivision"] = params.subdivision
+    if params.rhythm_variety != "off":
+        config_dict["rhythm_variety"] = params.rhythm_variety
+    if params.roles is not None:
+        config_dict["roles"] = params.roles
+    if params.layering != "off":
+        config_dict["layering"] = params.layering
+    if params.density_by_tension:
+        config_dict["density_by_tension"] = True
+
     manifest = RunManifest(
         seed=params.seed,
-        config_dump=_json_ready(
-            {
-                "run_config": run_config,
-                "meter": params.meter,
-                "groove_family": params.groove_family,
-                "tempo_bpm": params.tempo_bpm,
-                "output_dir": str(OUTPUT_DIR),
-                "pitch_bend_range": params.pitch_bend_range,
-                "rendering_method": params.rendering_method,
-                "track_instruments": track_instruments,
-            }
-        ),
+        config_dump=_json_ready(config_dict),
         structural_stats=structural_stats,
         sb_stats=SBDiagnostics.from_plan(plan_result),
     )
@@ -498,7 +548,7 @@ def _render_midi_preview_wav(
 
     peak = float(np.max(np.abs(samples)))
     if peak > 0:
-        samples = samples * min(0.95 / peak, 1.0)
+        samples *= np.float32(min(0.95 / peak, 1.0))
 
     wav_path.parent.mkdir(parents=True, exist_ok=True)
     pcm = (samples * 32767.0).clip(-32768, 32767).astype("<i2")
@@ -865,6 +915,11 @@ def generate_music(
     lead_program: Any,
     drum_track: list[str],
     section_wise: bool = True,
+    subdivision: Any = 1,
+    rhythm_variety: str = "off",
+    roles: str | None = None,
+    layering: str = "off",
+    density_by_tension: bool = False,
 ) -> tuple[
     str,
     dict[str, Any],
@@ -894,6 +949,11 @@ def generate_music(
             lead_program,
             drum_track,
             section_wise,
+            subdivision,
+            rhythm_variety,
+            roles,
+            layering,
+            density_by_tension,
         )
         artifacts = _generate_artifacts(params)
         summary = _score_summary(artifacts.score_path, artifacts.manifest_path)
@@ -1031,6 +1091,38 @@ with gr.Blocks(title="MIDI Generator", fill_height=True) as demo:
                         elem_classes="density-box",
                     )
                     sample_path = gr.Checkbox(label="Choose Sample Path", value=False)
+            with gr.Accordion("Arrangement & Rhythm", open=False):
+                with gr.Row():
+                    subdivision = gr.Dropdown(
+                        label="subdivision",
+                        choices=[1, 2, 4],
+                        value=1,
+                        info="1=default (quarter notes), 2=8ths, 4=16ths",
+                    )
+                    rhythm_variety = gr.Dropdown(
+                        label="rhythm-variety",
+                        choices=["off", "low", "high"],
+                        value="off",
+                        info="Rhythm pattern variety per beat",
+                    )
+                with gr.Row():
+                    roles = gr.Textbox(
+                        label="roles (comma-separated)",
+                        value="",
+                        placeholder="bass,harmony,melody,perc",
+                        info="Filter or enable specific roles; blank=all default tracks",
+                    )
+                    layering = gr.Dropdown(
+                        label="layering",
+                        choices=["off", "auto"],
+                        value="off",
+                        info="Section-based role plan (intro -> verse -> climax)",
+                    )
+                    density_by_tension = gr.Checkbox(
+                        label="density-by-tension",
+                        value=False,
+                        info="Scale rhythm density with harmonic tension",
+                    )
             generate_button = gr.Button("Generate", variant="primary")
             dashboard = gr.HTML()
             status = gr.Markdown()
@@ -1066,6 +1158,11 @@ with gr.Blocks(title="MIDI Generator", fill_height=True) as demo:
             lead_program,
             drum_track,
             section_wise,
+            subdivision,
+            rhythm_variety,
+            roles,
+            layering,
+            density_by_tension,
         ],
         outputs=[
             dashboard,

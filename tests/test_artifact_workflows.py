@@ -247,6 +247,43 @@ class TestUiArtifactWorkflow(unittest.TestCase):
                     ui._generate_artifacts(replace(params, beats=4, section_wise=False))
                 self.assertEqual(solve.call_count, 1)
 
+    def test_ui_generation_supports_arrangement_parameters(self) -> None:
+        params_default = ui._normalize_inputs(
+            11, 4, 12, "4/4", "straight", 120, False,
+            0.75, 0.60, 0.55, 0.45, 2, "MPE", 34, 5, 88, ["drums"],
+            section_wise=False,
+        )
+        self.assertEqual(params_default.subdivision, 1)
+        self.assertEqual(params_default.rhythm_variety, "off")
+        self.assertIsNone(params_default.roles)
+        self.assertEqual(params_default.layering, "off")
+        self.assertFalse(params_default.density_by_tension)
+
+        params_arranged = ui._normalize_inputs(
+            11, 4, 12, "4/4", "straight", 120, False,
+            0.75, 0.60, 0.55, 0.45, 2, "MPE", 34, 5, 88, ["drums"],
+            section_wise=False,
+            subdivision=2,
+            rhythm_variety="low",
+            roles="bass,melody",
+            layering="off",
+            density_by_tension=True,
+        )
+        self.assertEqual(params_arranged.subdivision, 2)
+        self.assertEqual(params_arranged.rhythm_variety, "low")
+        self.assertEqual(params_arranged.roles, "bass,melody")
+        self.assertTrue(params_arranged.density_by_tension)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with patch.object(ui, "OUTPUT_DIR", Path(temp_dir)):
+                artifacts = ui._generate_artifacts(params_arranged)
+                manifest = json.loads(artifacts.manifest_path.read_text())
+                self.assertEqual(manifest["config"]["subdivision"], 2)
+                self.assertEqual(manifest["config"]["rhythm_variety"], "low")
+                self.assertEqual(manifest["config"]["roles"], "bass,melody")
+                self.assertTrue(manifest["config"]["density_by_tension"])
+                self.assertTrue(artifacts.midi_path.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
